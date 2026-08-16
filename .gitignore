@@ -8,6 +8,7 @@ __pycache__/
 .coverage
 htmlcov/
 BUGS.MD
+AGENTS.MD
 .env
 .DS_Store
 *.egg-info/
