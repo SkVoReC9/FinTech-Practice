@@ -1,0 +1,17 @@
+.venv
+__pycache__
+*.py[cod]
+*.db
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.git
+.agent-reports
+BUGS.MD
+frontend/node_modules
+frontend/dist
+**/__pycache__
+*.egg-info
+.htmlcov
+.coverage
+.env
