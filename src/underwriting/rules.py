@@ -13,7 +13,10 @@ class RuleDecision:
 
 
 class RuleEngine:
-    """Deterministic underwriting rules for CREDIT and LOAN."""
+    """Deterministic underwriting rules for CREDIT, AUTOCREDIT, LOAN, CARD, IPOTEKA.
+
+    AUTOCREDIT uses the same load / free-income rules as CREDIT.
+    """
 
     def decide(
         self,
@@ -26,6 +29,7 @@ class RuleEngine:
         income = to_decimal(client.income)
         current_load = to_decimal(client.current_load)
         future_monthly = money(future_monthly)
+        is_ipoteka = product_type == ProductType.IPOTEKA.value
 
         if client.age < 20 or client.age > 70:
             reasons.append("age_out_of_range")
@@ -38,10 +42,16 @@ class RuleEngine:
                 reasons.append("current_load_exceeds_65_percent")
 
             total_load = money(current_load + future_monthly)
-            if total_load / income > Decimal("0.75"):
+            if is_ipoteka:
+                if total_load / income >= Decimal("0.60"):
+                    reasons.append("ipoteka_free_income_below_40_percent")
+            elif total_load / income > Decimal("0.75"):
                 reasons.append("free_income_below_25_percent")
 
         if product_type == ProductType.LOAN.value and income < Decimal("20000"):
             reasons.append("loan_income_below_20000")
+
+        if is_ipoteka and income < Decimal("100000"):
+            reasons.append("ipoteka_income_below_100000")
 
         return RuleDecision(approved=len(reasons) == 0, reasons=reasons)

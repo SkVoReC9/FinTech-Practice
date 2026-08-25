@@ -20,6 +20,7 @@ from src.schedule.repo import ScheduleRepo
 from src.schedule.service import ScheduleService
 from src.shared.db import SessionLocal, get_db, init_db
 from src.shared.errors import AppError, NotFoundError
+from src.user.handler import router as user_router
 
 
 def _cors_origins() -> list[str]:
@@ -32,12 +33,13 @@ def _cors_origins() -> list[str]:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    init_db()
-    db = SessionLocal()
-    try:
-        seed_products(db)
-    finally:
-        db.close()
+    if os.getenv("TESTING") != "1":
+        init_db()
+        db = SessionLocal()
+        try:
+            seed_products(db)
+        finally:
+            db.close()
     yield
 
 
@@ -53,6 +55,7 @@ app.add_middleware(
 
 app.include_router(product_router)
 app.include_router(client_router)
+app.include_router(user_router)
 app.include_router(application_router)
 app.include_router(contract_router)
 app.include_router(schedule_router)

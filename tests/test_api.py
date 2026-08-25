@@ -23,18 +23,188 @@ def _products(client: TestClient) -> dict[str, dict]:
     return {p["code"]: p for p in response.json()}
 
 
+def _register_user(client: TestClient, **overrides) -> dict:
+    payload = {
+        "email": "user@example.com",
+        "full_name": "Ivan Ivanov",
+        "age": 35,
+        "income": "100000.00",
+        "obligations": "10000.00",
+    }
+    payload.update(overrides)
+    response = client.post("/users/register", json=payload)
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
 def test_health(client: TestClient) -> None:
     response = client.get("/health")
     assert response.status_code == 200
     assert response.json()["status"] == "ok"
 
 
+def test_user_register_login_recover(client: TestClient) -> None:
+    registered = _register_user(client, email="Alice@Example.COM")
+    user = registered["user"]
+    secret_code = registered["secret_code"]
+    assert user["email"] == "alice@example.com"
+    assert user["full_name"] == "Ivan Ivanov"
+    assert user["age"] == 35
+    assert user["income"] == "100000.00"
+    assert user["obligations"] == "10000.00"
+    assert user["client_id"] == registered["client_id"]
+    assert len(secret_code) == 8
+    assert all(ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" for ch in secret_code)
+
+    got = client.get(f"/users/{user['id']}")
+    assert got.status_code == 200
+    assert got.json()["id"] == user["id"]
+    assert got.json()["client_id"] == registered["client_id"]
+
+    client_resp = client.get(f"/clients/{registered['client_id']}")
+    assert client_resp.status_code == 200
+    assert client_resp.json()["credit_rating"] == 700
+    assert client_resp.json()["current_load"] == "10000.00"
+
+    login = client.post(
+        "/users/login",
+        json={"email": "alice@example.com", "secret_code": secret_code},
+    )
+    assert login.status_code == 200, login.text
+    assert login.json()["user"]["id"] == user["id"]
+    assert "secret_code" not in login.json()
+
+    bad_login = client.post(
+        "/users/login",
+        json={"email": "alice@example.com", "secret_code": "WRONG123"},
+    )
+    assert bad_login.status_code == 401
+    assert bad_login.json()["error"]["code"] == "invalid_credentials"
+
+    recover = client.post("/users/recover", json={"email": "alice@example.com"})
+    assert recover.status_code == 200, recover.text
+    new_code = recover.json()["secret_code"]
+    assert new_code != secret_code
+    assert recover.json()["user"]["id"] == user["id"]
+
+    old_login = client.post(
+        "/users/login",
+        json={"email": "alice@example.com", "secret_code": secret_code},
+    )
+    assert old_login.status_code == 401
+
+    new_login = client.post(
+        "/users/login",
+        json={"email": "alice@example.com", "secret_code": new_code},
+    )
+    assert new_login.status_code == 200
+
+
+def test_user_register_duplicate_email(client: TestClient) -> None:
+    _register_user(client, email="dup@example.com")
+    again = client.post(
+        "/users/register",
+        json={
+            "email": "DUP@example.com",
+            "full_name": "Petr Petrov",
+            "age": 40,
+            "income": "80000.00",
+            "obligations": "0.00",
+        },
+    )
+    assert again.status_code == 409
+    assert again.json()["error"]["code"] == "email_already_registered"
+
+
+def test_user_recover_not_found(client: TestClient) -> None:
+    response = client.post("/users/recover", json={"email": "missing@example.com"})
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "user_not_found"
+
+
 def test_products_seeded(client: TestClient) -> None:
     products = _products(client)
     assert "CONSUMER_CREDIT" in products
     assert "MICRO_LOAN" in products
+    assert "CREDIT_CARD" in products
+    assert "IPOTEKA" in products
+    assert "AUTOCREDIT" in products
     assert products["CONSUMER_CREDIT"]["min_annual_rate"] == "20.0000"
     assert products["MICRO_LOAN"]["max_term"] == 60
+    assert products["CREDIT_CARD"]["min_term"] == 240
+    assert products["CREDIT_CARD"]["max_term"] == 240
+    assert products["IPOTEKA"]["max_amount"] == "30000000.00"
+    assert products["AUTOCREDIT"]["product_type"] == "AUTOCREDIT"
+    assert products["AUTOCREDIT"]["min_amount"] == "250000.00"
+    assert products["AUTOCREDIT"]["max_amount"] == "8000000.00"
+    assert products["AUTOCREDIT"]["min_term"] == 12
+    assert products["AUTOCREDIT"]["max_term"] == 96
+    assert products["AUTOCREDIT"]["min_annual_rate"] == "10.0000"
+    assert products["AUTOCREDIT"]["max_annual_rate"] == "25.0000"
+
+
+def test_autocredit_create_persists_car_fields(client: TestClient) -> None:
+    person = _create_client(client)
+    autocredit = _products(client)["AUTOCREDIT"]
+
+    app_resp = client.post(
+        "/applications",
+        json={
+            "client_id": person["id"],
+            "product_id": autocredit["id"],
+            "amount": "500000.00",
+            "term": 36,
+            "car_condition": "USED",
+            "insurance_osago": True,
+            "insurance_kasko": False,
+        },
+    )
+    assert app_resp.status_code == 201, app_resp.text
+    body = app_resp.json()
+    assert body["car_condition"] == "USED"
+    assert body["insurance_osago"] is True
+    assert body["insurance_kasko"] is False
+    assert body["amount"] == "500000.00"
+    assert body["grace_period"] is None
+    assert body["property_amount"] is None
+
+
+def _ipoteka_create_payload(person_id: str, product_id: str, **overrides) -> dict:
+    payload = {
+        "client_id": person_id,
+        "product_id": product_id,
+        "amount": "1000000.00",
+        "term": 120,
+        "property_amount": "1500000.00",
+        "down_payment": "500000.00",
+        "property_kind": "SECONDARY",
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_ipoteka_create_computes_amount_from_property(client: TestClient) -> None:
+    person = _create_client(client, income="150000.00", current_load="10000.00")
+    ipoteka = _products(client)["IPOTEKA"]
+
+    app_resp = client.post(
+        "/applications",
+        json=_ipoteka_create_payload(
+            person["id"],
+            ipoteka["id"],
+            amount="1.00",
+            property_amount="2000000.00",
+            down_payment="750000.00",
+            property_kind="NEWBUILD",
+        ),
+    )
+    assert app_resp.status_code == 201, app_resp.text
+    body = app_resp.json()
+    assert body["amount"] == "1250000.00"
+    assert body["property_amount"] == "2000000.00"
+    assert body["down_payment"] == "750000.00"
+    assert body["property_kind"] == "NEWBUILD"
+
 
 
 def test_credit_approve_creates_contract_and_schedule(client: TestClient) -> None:
@@ -143,3 +313,88 @@ def test_payment_flow_closes_short_loan(client: TestClient) -> None:
 
     contract = client.get(f"/contracts/{contract_id}").json()
     assert contract["status"] == "CLOSED"
+
+
+def test_ipoteka_pending_documents_then_confirm(client: TestClient) -> None:
+    person = _create_client(client, income="150000.00", current_load="10000.00")
+    ipoteka = _products(client)["IPOTEKA"]
+
+    app_resp = client.post(
+        "/applications",
+        json=_ipoteka_create_payload(person["id"], ipoteka["id"]),
+    )
+    assert app_resp.status_code == 201, app_resp.text
+    application_id = app_resp.json()["id"]
+
+    submit = client.post(f"/applications/{application_id}/submit")
+    assert submit.status_code == 200, submit.text
+    body = submit.json()
+    assert body["status"] == "PENDING_DOCUMENTS"
+    assert body["documents_due_at"] is not None
+    assert body["documents_provided"] is False
+    assert client.get(f"/applications/{application_id}/contract").status_code == 404
+
+    confirm = client.post(f"/applications/{application_id}/documents/confirm")
+    assert confirm.status_code == 200, confirm.text
+    assert confirm.json()["status"] == "APPROVED"
+    assert confirm.json()["documents_provided"] is True
+    assert client.get(f"/applications/{application_id}/contract").status_code == 200
+
+
+def test_ipoteka_decline_documents(client: TestClient) -> None:
+    person = _create_client(client, income="150000.00", current_load="10000.00")
+    ipoteka = _products(client)["IPOTEKA"]
+    app_resp = client.post(
+        "/applications",
+        json=_ipoteka_create_payload(person["id"], ipoteka["id"]),
+    )
+    application_id = app_resp.json()["id"]
+    assert client.post(f"/applications/{application_id}/submit").json()["status"] == (
+        "PENDING_DOCUMENTS"
+    )
+
+    decline = client.post(f"/applications/{application_id}/documents/decline")
+    assert decline.status_code == 200
+    body = decline.json()
+    assert body["status"] == "REJECTED"
+    assert "documents_declined" in body["decision_reasons"]
+    assert client.get(f"/applications/{application_id}/contract").status_code == 404
+
+
+def test_ipoteka_reject_low_income(client: TestClient) -> None:
+    person = _create_client(client, income="80000.00", current_load="5000.00")
+    ipoteka = _products(client)["IPOTEKA"]
+    app_resp = client.post(
+        "/applications",
+        json=_ipoteka_create_payload(person["id"], ipoteka["id"]),
+    )
+    submit = client.post(f"/applications/{app_resp.json()['id']}/submit")
+    body = submit.json()
+    assert body["status"] == "REJECTED"
+    assert "ipoteka_income_below_100000" in body["decision_reasons"]
+
+
+def test_ipoteka_documents_ttl_expired(client: TestClient, db_session) -> None:
+    from src.application.models import ApplicationModel
+
+    person = _create_client(client, income="150000.00", current_load="10000.00")
+    ipoteka = _products(client)["IPOTEKA"]
+    app_resp = client.post(
+        "/applications",
+        json=_ipoteka_create_payload(person["id"], ipoteka["id"]),
+    )
+    application_id = app_resp.json()["id"]
+    assert client.post(f"/applications/{application_id}/submit").json()["status"] == (
+        "PENDING_DOCUMENTS"
+    )
+
+    row = db_session.get(ApplicationModel, application_id)
+    assert row is not None
+    row.documents_due_at = "2000-01-01T00:00:00+00:00"
+    db_session.commit()
+
+    got = client.get(f"/applications/{application_id}")
+    assert got.status_code == 200
+    body = got.json()
+    assert body["status"] == "REJECTED"
+    assert "documents_ttl_expired" in body["decision_reasons"]

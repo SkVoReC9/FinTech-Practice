@@ -1,4 +1,20 @@
 services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: fintech
+      POSTGRES_PASSWORD: fintech
+      POSTGRES_DB: fintech_practice
+    ports:
+      - "5433:5432"
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fintech -d fintech_practice"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
   api:
     build:
       context: .
@@ -7,9 +23,11 @@ services:
       - "8080:8080"
     environment:
       CORS_ORIGINS: "http://localhost:5173,http://localhost:80,http://localhost"
-      DATABASE_URL: "sqlite:////data/fintech_practice.db"
-    volumes:
-      - api-data:/data
+      DATABASE_URL: "postgresql+psycopg://fintech:fintech@db:5432/fintech_practice"
+      DOCUMENTS_TTL_HOURS: "72"
+    depends_on:
+      db:
+        condition: service_healthy
 
   web:
     build:
@@ -23,4 +41,4 @@ services:
       - api
 
 volumes:
-  api-data:
+  pg-data:

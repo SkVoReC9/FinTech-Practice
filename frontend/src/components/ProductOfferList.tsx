@@ -1,56 +1,84 @@
+import { Link } from "react-router-dom";
 import type { Product } from "../api/products";
-
-function formatMoney(value: string): string {
-  const n = Number(value);
-  if (Number.isNaN(n)) return value;
-  return new Intl.NumberFormat("ru-RU", {
-    style: "currency",
-    currency: "RUB",
-    maximumFractionDigits: 0,
-  }).format(n);
-}
-
-function termLabel(product: Product): string {
-  const unit = product.term_unit === "MONTH" ? "мес." : "дн.";
-  return `${product.min_term}–${product.max_term} ${unit}`;
-}
-
-function typeLabel(product: Product): string {
-  return product.product_type === "CREDIT" ? "Кредит" : "Займ";
-}
-
-function displayName(product: Product): string {
-  if (product.code === "CONSUMER_CREDIT") return "Потребительский кредит";
-  if (product.code === "MICRO_LOAN") return "Микрозайм";
-  return product.name;
-}
+import {
+  displayName,
+  formatMoney,
+  formatRate,
+  productImage,
+  termLabel,
+  tileApproximatePayment,
+} from "../lib/productDisplay";
 
 type Props = {
   products: Product[];
-  onApply: (product: Product) => void;
 };
 
-export function ProductOfferList({ products, onApply }: Props) {
+function tileDescription(product: Product): string {
+  switch (product.code) {
+    case "CONSUMER_CREDIT":
+      return `${formatMoney(product.min_amount)} – ${formatMoney(product.max_amount)} · ${termLabel(product)}`;
+    case "MICRO_LOAN":
+      return `Быстрый займ на ${termLabel(product)}`;
+    case "CREDIT_CARD":
+      return `Лимит до ${formatMoney(product.max_amount)}`;
+    case "AUTOCREDIT":
+      return `На новый авто и с пробегом · ${termLabel(product)}`;
+    case "IPOTEKA":
+      return `Новостройка и вторичка · ${termLabel(product)}`;
+    default:
+      return `${formatMoney(product.min_amount)} – ${formatMoney(product.max_amount)}`;
+  }
+}
+
+function tileBadge(product: Product): string | null {
+  switch (product.code) {
+    case "CONSUMER_CREDIT":
+      return `от ${formatRate(product.min_annual_rate)}%`;
+    case "MICRO_LOAN":
+      return "До 60 дней";
+    case "CREDIT_CARD":
+      return "С грейсом";
+    case "AUTOCREDIT":
+      return `от ${formatRate(product.min_annual_rate)}%`;
+    case "IPOTEKA":
+      return `от ${formatRate(product.min_annual_rate)}%`;
+    default:
+      return null;
+  }
+}
+
+export function ProductOfferList({ products }: Props) {
   return (
-    <section className="offer-list" aria-label="Продукты">
-      {products.map((product) => (
-        <article key={product.id} className="offer">
-          <div>
-            <span className="offer-type">{typeLabel(product)}</span>
-            <h2 className="offer-title">{displayName(product)}</h2>
-            <p className="offer-meta">
-              {formatMoney(product.min_amount)} – {formatMoney(product.max_amount)}
-              {" · "}
-              {termLabel(product)}
-              {" · "}
-              ставка {product.min_annual_rate}%–{product.max_annual_rate}%
-            </p>
-          </div>
-          <button type="button" className="btn" onClick={() => onApply(product)}>
-            Оформить
-          </button>
-        </article>
-      ))}
+    <section className="tile-grid" aria-label="Продукты">
+      {products.map((product) => {
+        const badge = tileBadge(product);
+        const payment = tileApproximatePayment(product);
+        return (
+          <Link
+            key={product.id}
+            to={`/products/${product.id}`}
+            className="product-tile"
+          >
+            {badge ? <span className="product-tile-badge">{badge}</span> : null}
+            <div className="product-tile-copy">
+              <h2 className="product-tile-title">{displayName(product)}</h2>
+              <p className="product-tile-desc">{tileDescription(product)}</p>
+              {payment != null ? (
+                <p className="product-tile-payment">
+                  ≈ {formatMoney(payment)}/мес.
+                </p>
+              ) : null}
+              <span className="product-tile-cta">Подобрать</span>
+            </div>
+            <img
+              className="product-tile-art"
+              src={productImage(product.code)}
+              alt=""
+              loading="lazy"
+            />
+          </Link>
+        );
+      })}
     </section>
   );
 }

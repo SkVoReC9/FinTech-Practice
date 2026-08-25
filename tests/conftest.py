@@ -24,6 +24,7 @@ def db_session() -> Generator[Session, None, None]:
     from src.payment import models as payment_models  # noqa: F401
     from src.product import models as product_models  # noqa: F401
     from src.schedule import models as schedule_models  # noqa: F401
+    from src.user import models as user_models  # noqa: F401
 
     engine = create_engine(
         "sqlite://",

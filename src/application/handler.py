@@ -53,3 +53,19 @@ def submit_application(
     service: ApplicationService = Depends(get_application_service),
 ) -> ApplicationOut:
     return service.submit(application_id)
+
+
+@router.post("/{application_id}/documents/confirm", response_model=ApplicationOut)
+def confirm_documents(
+    application_id: str,
+    service: ApplicationService = Depends(get_application_service),
+) -> ApplicationOut:
+    return service.confirm_documents(application_id)
+
+
+@router.post("/{application_id}/documents/decline", response_model=ApplicationOut)
+def decline_documents(
+    application_id: str,
+    service: ApplicationService = Depends(get_application_service),
+) -> ApplicationOut:
+    return service.decline_documents(application_id)

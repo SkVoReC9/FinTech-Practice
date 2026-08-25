@@ -13,6 +13,8 @@ RUN pip install --no-cache-dir "poetry==${POETRY_VERSION}"
 COPY pyproject.toml poetry.lock ./
 RUN poetry install --only main --no-root
 
+COPY alembic.ini ./
+COPY alembic ./alembic
 COPY src ./src
 
 EXPOSE 8080

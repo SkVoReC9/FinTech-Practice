@@ -9,6 +9,9 @@ from src.shared.db import Base
 class ProductType(str, Enum):
     CREDIT = "CREDIT"
     LOAN = "LOAN"
+    CARD = "CARD"
+    IPOTEKA = "IPOTEKA"
+    AUTOCREDIT = "AUTOCREDIT"
 
 
 class TermUnit(str, Enum):

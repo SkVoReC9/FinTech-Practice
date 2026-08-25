@@ -5,6 +5,13 @@ export type ApplicationCreate = {
   product_id: string;
   amount: string;
   term: number;
+  car_condition?: "NEW" | "USED" | "ANY" | null;
+  insurance_osago?: boolean | null;
+  insurance_kasko?: boolean | null;
+  grace_period?: boolean | null;
+  property_amount?: string | null;
+  down_payment?: string | null;
+  property_kind?: "SECONDARY" | "NEWBUILD" | null;
 };
 
 export type ApplicationOut = {
@@ -14,6 +21,13 @@ export type ApplicationOut = {
   amount: string;
   term: number;
   status: string;
+  car_condition?: "NEW" | "USED" | "ANY" | null;
+  insurance_osago?: boolean | null;
+  insurance_kasko?: boolean | null;
+  grace_period?: boolean | null;
+  property_amount?: string | null;
+  down_payment?: string | null;
+  property_kind?: "SECONDARY" | "NEWBUILD" | null;
 };
 
 export function createApplication(

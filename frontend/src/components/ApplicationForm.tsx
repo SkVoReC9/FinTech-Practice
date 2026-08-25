@@ -51,7 +51,11 @@ export function ApplicationForm({ product, onCancel, onAccepted }: Props) {
       ? "Потребительский кредит"
       : product.code === "MICRO_LOAN"
         ? "Микрозайм"
-        : product.name;
+        : product.code === "CREDIT_CARD"
+          ? "Кредитная карта"
+          : product.code === "IPOTEKA"
+            ? "Ипотека"
+            : product.name;
 
   return (
     <section className="panel" aria-label="Оформление заявки">

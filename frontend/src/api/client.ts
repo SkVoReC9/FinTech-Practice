@@ -1,3 +1,5 @@
+import { getSession } from "../lib/session";
+
 export const API_BASE =
   import.meta.env.VITE_API_BASE ?? "http://localhost:8080";
 
@@ -9,10 +11,18 @@ export async function apiFetch<T>(
   path: string,
   init?: RequestInit,
 ): Promise<T> {
+  const session = getSession();
+  const authHeaders: Record<string, string> = {};
+  // Forward-compatible: attach Bearer when JWT lands in accessToken
+  if (session?.accessToken) {
+    authHeaders.Authorization = `Bearer ${session.accessToken}`;
+  }
+
   const response = await fetch(`${API_BASE}${path}`, {
     ...init,
     headers: {
       "Content-Type": "application/json",
+      ...authHeaders,
       ...(init?.headers ?? {}),
     },
   });

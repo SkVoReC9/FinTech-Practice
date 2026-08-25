@@ -4,7 +4,7 @@ export type Product = {
   id: string;
   code: string;
   name: string;
-  product_type: "CREDIT" | "LOAN";
+  product_type: "CREDIT" | "LOAN" | "CARD" | "IPOTEKA" | "AUTOCREDIT";
   min_amount: string;
   max_amount: string;
   min_term: number;

@@ -1,5 +1,81 @@
 # RELEASE.MD
 
+## 0.1.6 — Пользователи + оформление заявки из UI
+
+### Changes
+
+- Модуль **`user`**: регистрация / вход / восстановление секретного кода, таблица `users` (Alembic `b2c3d4e5f6a7`)
+- При регистрации создаётся связанный **Client** (скоринг-профиль: ФИО, возраст, доход, обязательства → `current_load`, `credit_rating=700` заглушка)
+- Секретный код 8 символов показывается **один раз** при register/recover (хеш в БД); JWT нет, задел `accessToken` в session UI
+- UI: модалка auth, сессия в `localStorage`, кнопка **Оформить заявку** на форме продукта
+- Офферы: все видны сразу (светло-зелёная рамка); после правки формы подходящие — **бирюзовым** (без скрытия остальных)
+
+### Impact for QA
+
+- Нужна миграция / перезапуск API (`alembic upgrade head` или `docker compose up --build`)
+- Сценарий: каталог → продукт → параметры → Оформить → регистрация (сохранить код!) → заявка `DRAFT`
+- Повторный вход: email + код; забыли код → Восстановление (новый код в ответе API/UI, письма нет)
+- Выход чистит `localStorage`; без сессии снова модалка
+- Дубликат email → 409 `email_already_registered`
+- Неверный код → 401 `invalid_credentials`
+
+## 0.1.5 — Плитки продуктов + AUTOCREDIT + поля форм
+
+### Changes
+
+- Seed/тип продукта **`AUTOCREDIT`**: 250 000–8 000 000, срок 12–96 мес., ставка 10–25%
+- Поля заявки (API/DB, Alembic `a1b2c3d4e5f6`): `car_condition`, `insurance_osago`, `insurance_kasko`, `grace_period`, `property_amount`, `down_payment`, `property_kind`
+- Create: валидация по типу продукта; для IPOTEKA `amount = property_amount − down_payment`
+- Underwriting: AUTOCREDIT как CREDIT
+- UI: каталог-плитки с картинками, `react-router` (`/` → `/products/:id`), формы по продуктам **без submit**
+- Под формой: до 20 предложений банков/МФО; фильтр по параметрам формы; подходящие — светло-зелёная рамка
+- Картинки в `frontend/public/products/`
+
+### Impact for QA
+
+- После обновления: миграция Alembic + перезапуск API (seed синхронизирует параметры продуктов, в т.ч. max AUTOCREDIT **8 000 000**); при чистом стенде — `docker compose down -v && up --build`
+- Каталог UI: сетка белых плиток (2 колонки) как витрина — заголовок/описание слева, кнопка «Подобрать», иллюстрация справа снизу; 5 продуктов
+- Формы только UI (заявка через API отдельно)
+- `POST /applications` для AUTOCREDIT/CARD/IPOTEKA требует новые поля (см. DOCS.MD)
+- Кредит в UI: под формой приблизительный платёж по средней ставке
+- На `/products/:id` — список партнёрских офферов (банки / МФО); клик по офферу пока ничего не делает
+- Старая клиентская форма UI не используется
+
+## 0.1.4 — Postgres in Docker + Alembic
+
+### Changes
+
+- Docker Compose: сервис **Postgres 16** (`db`), API на `postgresql+psycopg://…`
+- Проброс Postgres на хост: **`5433:5432`** (чтобы не конфликтовать с другим приложением на `5432`)
+- Зависимости: `psycopg[binary]`, `alembic`
+- Миграции в `alembic/versions/`; при старте API — `alembic upgrade head`, затем seed
+- Локальный Poetry по умолчанию может оставаться на SQLite; тесты — in-memory SQLite
+
+### Impact for QA
+
+- Подъём: `docker compose down -v && docker compose up --build` (сброс volume `pg-data` чистит данные)
+- Порты: API `8080`, UI `5173`, Postgres с хоста **`5433`** (внутри сети Docker по-прежнему `db:5432`)
+- Ошибка `no column named documents_due_at` на старом SQLite-volume больше не актуальна для Docker-пути
+- Схему менять через новые Alembic-ревизии, не надеясь на `create_all` для существующих БД
+
+## 0.1.3 — CREDIT_CARD + IPOTEKA + PENDING_DOCUMENTS
+
+### Changes
+
+- Типы продуктов `CARD`, `IPOTEKA`; seed `CREDIT_CARD`, `IPOTEKA`
+- Статус заявки `PENDING_DOCUMENTS`; поля `documents_due_at`, `documents_provided`
+- Underwriting: CARD как CREDIT; IPOTEKA — доход ≥ 100 000 и свободный доход > 40%
+- API: `POST .../documents/confirm`, `POST .../documents/decline`; TTL документов 72ч (`DOCUMENTS_TTL_HOURS`)
+- UI: отображение четырёх офферов (документы в UI пока нет)
+
+### Impact for QA
+
+- После обновления **сбросить БД** (новые колонки applications)
+- Каталог: 4 продукта; карта — term всегда 240
+- IPOTEKA after submit (pass) → `PENDING_DOCUMENTS`, контракта нет до `documents/confirm`
+- Decline / TTL → `REJECTED` с `documents_declined` / `documents_ttl_expired`
+- Негатив IPOTEKA: `ipoteka_income_below_100000`, `ipoteka_free_income_below_40_percent`
+
 ## 0.1.2 — Docker + Python 3.13
 
 ### Changes
