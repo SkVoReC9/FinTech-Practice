@@ -9,6 +9,7 @@ from src.client.schemas import ClientCreate
 from src.client.service import ClientService
 from src.shared.decimal_utils import money, to_decimal
 from src.shared.errors import AppError, ConflictError
+from src.shared.logging_setup import get_logger
 from src.user.models import UserModel
 from src.user.repo import UserRepo
 from src.user.schemas import (
@@ -24,6 +25,7 @@ from src.user.schemas import (
 _SECRET_ALPHABET = string.ascii_uppercase + string.digits
 _SECRET_LENGTH = 8
 _SALT_BYTES = 16
+logger = get_logger("user")
 
 
 class UserService:
@@ -63,6 +65,12 @@ class UserService:
             created_at=datetime.now(UTC).isoformat(),
         )
         saved = self.repo.save(user)
+        logger.info(
+            "user_registered user_id=%s email=%s client_id=%s",
+            saved.id,
+            email,
+            client.id,
+        )
         return UserRegisterOut(
             user=self._to_out(saved),
             secret_code=secret_code,
@@ -73,7 +81,9 @@ class UserService:
         email = payload.email.strip().lower()
         user = self.repo.get_by_email(email)
         if user is None or not self._verify_secret_code(payload.secret_code, user.secret_code_hash):
+            logger.warning("user_login_failed email=%s", email)
             raise AppError("Invalid email or secret code", code="invalid_credentials", status_code=401)
+        logger.info("user_login_ok user_id=%s email=%s", user.id, email)
         return UserLoginOut(user=self._to_out(user))
 
     def recover(self, payload: UserRecover) -> UserRecoverOut:
@@ -82,6 +92,7 @@ class UserService:
         secret_code = self._generate_secret_code()
         user.secret_code_hash = self._hash_secret_code(secret_code)
         saved = self.repo.save(user)
+        logger.info("user_recovered user_id=%s email=%s", saved.id, email)
         return UserRecoverOut(user=self._to_out(saved), secret_code=secret_code)
 
     def get(self, user_id: str) -> UserOut:

@@ -4,6 +4,9 @@ from src.client.models import ClientModel
 from src.client.repo import ClientRepo
 from src.client.schemas import ClientCreate, ClientOut
 from src.shared.decimal_utils import money, to_decimal
+from src.shared.logging_setup import get_logger
+
+logger = get_logger("client")
 
 
 class ClientService:
@@ -19,7 +22,14 @@ class ClientService:
             current_load=str(money(payload.current_load)),
             credit_rating=payload.credit_rating,
         )
-        return self._to_out(self.repo.save(client))
+        saved = self.repo.save(client)
+        logger.info(
+            "client_created client_id=%s age=%s credit_rating=%s",
+            saved.id,
+            saved.age,
+            saved.credit_rating,
+        )
+        return self._to_out(saved)
 
     def get(self, client_id: str) -> ClientOut:
         return self._to_out(self.repo.get_by_id(client_id))

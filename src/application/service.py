@@ -4,17 +4,27 @@ import random
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 
 from sqlalchemy.orm import Session
 
+from src.application.conveyor import now_iso, stage_due_iso
 from src.application.models import (
+    ApplicationClarificationFileModel,
     ApplicationModel,
     ApplicationStatus,
     CarCondition,
+    ClarificationType,
     PropertyKind,
 )
 from src.application.repo import ApplicationRepo
-from src.application.schemas import ApplicationCreate, ApplicationOut
+from src.application.schemas import (
+    ApplicationCreate,
+    ApplicationOut,
+    ClarificationFileOut,
+    ObligationsClarificationIn,
+    StatusEventOut,
+)
 from src.client.service import ClientService
 from src.contract.service import ContractService
 from src.product.models import ProductType, TermUnit
@@ -22,7 +32,24 @@ from src.product.service import ProductService
 from src.shared.annuity import PeriodUnit, future_monthly_obligation
 from src.shared.decimal_utils import money, rate, to_decimal
 from src.shared.errors import ConflictError, ValidationAppError
+from src.shared.logging_setup import get_logger
+from src.underwriting.rules import CLARIFICATION_MESSAGES, Verdict
 from src.underwriting.service import UnderwritingService
+from src.user.repo import UserRepo
+
+logger = get_logger("application")
+
+WORK_PROOF_EXTS = {".pdf", ".jpg", ".jpeg", ".doc", ".docx"}
+NDFL_EXTS = {".pdf", ".doc", ".docx"}
+COLLATERAL_EXTS = {".pdf", ".jpg", ".jpeg", ".doc", ".docx"}
+
+MIME_BY_EXT = {
+    ".pdf": "application/pdf",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".doc": "application/msword",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+}
 
 
 def _documents_ttl_hours() -> int:
@@ -31,6 +58,11 @@ def _documents_ttl_hours() -> int:
         return max(1, int(raw))
     except ValueError:
         return 72
+
+
+def _uploads_root() -> Path:
+    root = Path(os.getenv("UPLOADS_DIR", "uploads"))
+    return root / "clarifications"
 
 
 class ApplicationService:
@@ -42,6 +74,7 @@ class ApplicationService:
         product_service: ProductService,
         underwriting_service: UnderwritingService,
         contract_service: ContractService,
+        user_repo: UserRepo | None = None,
     ):
         self.db = db
         self.repo = repo
@@ -49,6 +82,7 @@ class ApplicationService:
         self.product_service = product_service
         self.underwriting_service = underwriting_service
         self.contract_service = contract_service
+        self.user_repo = user_repo or UserRepo(db)
 
     def create(self, payload: ApplicationCreate) -> ApplicationOut:
         self.client_service.get_entity(payload.client_id)
@@ -121,6 +155,7 @@ class ApplicationService:
 
         self.product_service.validate_amount_and_term(product, amount, payload.term)
 
+        created_at = now_iso()
         application = ApplicationModel(
             id=str(uuid.uuid4()),
             client_id=payload.client_id,
@@ -136,13 +171,42 @@ class ApplicationService:
             property_amount=property_amount,
             down_payment=down_payment,
             property_kind=property_kind,
+            clarification_satisfied=False,
+            created_at=created_at,
         )
-        return self._to_out(self.repo.save(application))
+        saved = self.repo.save(application)
+        self._transition(saved, None, ApplicationStatus.DRAFT.value, note="created")
+        self.db.commit()
+        logger.info(
+            "application_created application_id=%s client_id=%s product_id=%s "
+            "amount=%s term=%s status=%s",
+            saved.id,
+            saved.client_id,
+            saved.product_id,
+            saved.amount,
+            saved.term,
+            saved.status,
+        )
+        return self._to_out(self.repo.get_by_id(saved.id))
 
     def get(self, application_id: str) -> ApplicationOut:
         application = self.repo.get_by_id(application_id)
         application = self._expire_documents_if_needed(application)
         return self._to_out(application)
+
+    def list_for_user(self, user_id: str) -> list[ApplicationOut]:
+        user = self.user_repo.get_by_id(user_id)
+        rows = self.repo.list_by_client_id(user.client_id)
+        result: list[ApplicationOut] = []
+        for row in rows:
+            expired = self._expire_documents_if_needed(row)
+            result.append(self._to_out(expired))
+        return result
+
+    def list_for_client(self, client_id: str) -> list[ApplicationOut]:
+        self.client_service.get_entity(client_id)
+        rows = self.repo.list_by_client_id(client_id)
+        return [self._to_out(self._expire_documents_if_needed(row)) for row in rows]
 
     def submit(self, application_id: str) -> ApplicationOut:
         application = self.repo.get_by_id(application_id)
@@ -152,7 +216,6 @@ class ApplicationService:
                 code="invalid_application_status",
             )
 
-        client = self.client_service.get_entity(application.client_id)
         product = self.product_service.get_entity(application.product_id)
         amount = to_decimal(application.amount)
 
@@ -174,31 +237,155 @@ class ApplicationService:
 
         application.annual_rate = str(annual_rate)
         application.future_monthly = str(future_monthly)
-        application.status = ApplicationStatus.SUBMITTED.value
-
-        decision = self.underwriting_service.decide(
-            product_type=product.product_type,
-            client=client,
-            future_monthly=future_monthly,
+        application.stage_due_at = stage_due_iso()
+        self._transition(
+            application,
+            ApplicationStatus.DRAFT.value,
+            ApplicationStatus.SUBMITTED.value,
+            note="submitted_to_conveyor",
         )
-        application.decision_reasons = json.dumps(decision.reasons, ensure_ascii=False)
-
-        if not decision.approved:
-            application.status = ApplicationStatus.REJECTED.value
-            self.repo.save(application)
-            return self._to_out(self.repo.get_by_id(application_id))
-
-        if product.product_type == ProductType.IPOTEKA.value:
-            due = datetime.now(UTC) + timedelta(hours=_documents_ttl_hours())
-            application.status = ApplicationStatus.PENDING_DOCUMENTS.value
-            application.documents_due_at = due.isoformat()
-            application.documents_provided = False
-            self.repo.save(application)
-            return self._to_out(self.repo.get_by_id(application_id))
-
-        application.status = ApplicationStatus.APPROVED.value
         self.repo.save(application)
-        self.contract_service.create_from_application(application, product)
+        logger.info(
+            "application_submitted application_id=%s status=SUBMITTED stage_due_at=%s",
+            application_id,
+            application.stage_due_at,
+        )
+        return self._to_out(self.repo.get_by_id(application_id))
+
+    def advance_one(self, application_id: str) -> ApplicationOut:
+        application = self.repo.get_by_id(application_id)
+        self._advance_application(application)
+        return self._to_out(self.repo.get_by_id(application_id))
+
+    def advance_due_batch(self) -> int:
+        due = self.repo.list_due_for_conveyor(now_iso=now_iso())
+        count = 0
+        for application in due:
+            try:
+                self._advance_application(application)
+                count += 1
+            except Exception:
+                logger.exception(
+                    "conveyor_advance_failed application_id=%s",
+                    application.id,
+                )
+        return count
+
+    def drain_until_wait(self, application_id: str, *, max_steps: int = 20) -> ApplicationOut:
+        """Test helper: advance until terminal / clarification / pending docs."""
+        waiting = {
+            ApplicationStatus.CLARIFICATION.value,
+            ApplicationStatus.PENDING_DOCUMENTS.value,
+            ApplicationStatus.APPROVED.value,
+            ApplicationStatus.REJECTED.value,
+            ApplicationStatus.DRAFT.value,
+        }
+        for _ in range(max_steps):
+            application = self.repo.get_by_id(application_id)
+            if application.status in waiting:
+                break
+            if application.stage_due_at:
+                application.stage_due_at = now_iso()
+                self.repo.save(application)
+            self._advance_application(self.repo.get_by_id(application_id))
+        return self._to_out(self.repo.get_by_id(application_id))
+
+    def submit_clarification_obligations(
+        self,
+        application_id: str,
+        payload: ObligationsClarificationIn,
+    ) -> ApplicationOut:
+        application = self.repo.get_by_id(application_id)
+        self._require_clarification(application, ClarificationType.OBLIGATIONS)
+        application.clarification_monthly_payments = str(money(payload.monthly_payments))
+        application.clarification_obligations_count = payload.obligations_count
+        application.clarification_satisfied = True
+        application.stage_due_at = stage_due_iso()
+        self._transition(
+            application,
+            ApplicationStatus.CLARIFICATION.value,
+            ApplicationStatus.SCORING.value,
+            note="obligations_clarification_received",
+        )
+        self.repo.save(application)
+        logger.info(
+            "clarification_obligations application_id=%s payments=%s count=%s",
+            application_id,
+            application.clarification_monthly_payments,
+            application.clarification_obligations_count,
+        )
+        return self._to_out(self.repo.get_by_id(application_id))
+
+    def submit_clarification_files(
+        self,
+        application_id: str,
+        *,
+        files: list[tuple[str, str, bytes, str | None]],
+    ) -> ApplicationOut:
+        """files: list of (role, original_name, content, content_type)."""
+        application = self.repo.get_by_id(application_id)
+        if application.status != ApplicationStatus.CLARIFICATION.value:
+            raise ConflictError(
+                f"Application status must be CLARIFICATION, got {application.status}",
+                code="invalid_application_status",
+            )
+        ctype = application.clarification_type
+        if ctype not in (
+            ClarificationType.WORK_PROOF.value,
+            ClarificationType.NDFL_2.value,
+            ClarificationType.COLLATERAL_EGRN.value,
+        ):
+            raise ConflictError(
+                f"Clarification type {ctype} does not accept files",
+                code="invalid_clarification_type",
+            )
+
+        if ctype == ClarificationType.WORK_PROOF.value:
+            self._validate_and_store_files(
+                application,
+                files,
+                allowed_roles={"work_proof"},
+                allowed_exts=WORK_PROOF_EXTS,
+                min_count=1,
+            )
+        elif ctype == ClarificationType.NDFL_2.value:
+            self._validate_and_store_files(
+                application,
+                files,
+                allowed_roles={"ndfl"},
+                allowed_exts=NDFL_EXTS,
+                min_count=1,
+            )
+        else:
+            roles = {role for role, *_ in files}
+            if roles != {"collateral", "egrn"}:
+                raise ValidationAppError(
+                    "COLLATERAL_EGRN requires files with roles collateral and egrn",
+                    code="clarification_files_required",
+                )
+            self._validate_and_store_files(
+                application,
+                files,
+                allowed_roles={"collateral", "egrn"},
+                allowed_exts=COLLATERAL_EXTS,
+                min_count=2,
+            )
+
+        application.clarification_satisfied = True
+        application.stage_due_at = stage_due_iso()
+        self._transition(
+            application,
+            ApplicationStatus.CLARIFICATION.value,
+            ApplicationStatus.SCORING.value,
+            note=f"clarification_files_received:{ctype}",
+        )
+        self.repo.save(application)
+        logger.info(
+            "clarification_files application_id=%s type=%s count=%s",
+            application_id,
+            ctype,
+            len(files),
+        )
         return self._to_out(self.repo.get_by_id(application_id))
 
     def confirm_documents(self, application_id: str) -> ApplicationOut:
@@ -211,9 +398,19 @@ class ApplicationService:
 
         product = self.product_service.get_entity(application.product_id)
         application.documents_provided = True
-        application.status = ApplicationStatus.APPROVED.value
+        self._transition(
+            application,
+            ApplicationStatus.PENDING_DOCUMENTS.value,
+            ApplicationStatus.APPROVED.value,
+            note="documents_confirmed",
+        )
+        application.stage_due_at = None
         self.repo.save(application)
         self.contract_service.create_from_application(application, product)
+        logger.info(
+            "documents_confirmed application_id=%s status=APPROVED",
+            application_id,
+        )
         return self._to_out(self.repo.get_by_id(application_id))
 
     def decline_documents(self, application_id: str) -> ApplicationOut:
@@ -228,9 +425,215 @@ class ApplicationService:
         if "documents_declined" not in reasons:
             reasons.append("documents_declined")
         application.decision_reasons = json.dumps(reasons, ensure_ascii=False)
-        application.status = ApplicationStatus.REJECTED.value
+        self._transition(
+            application,
+            ApplicationStatus.PENDING_DOCUMENTS.value,
+            ApplicationStatus.REJECTED.value,
+            note="documents_declined",
+        )
+        application.stage_due_at = None
         self.repo.save(application)
+        logger.warning(
+            "documents_declined application_id=%s status=REJECTED",
+            application_id,
+        )
         return self._to_out(self.repo.get_by_id(application_id))
+
+    def _advance_application(self, application: ApplicationModel) -> None:
+        status = application.status
+        if status == ApplicationStatus.SUBMITTED.value:
+            self._transition(
+                application,
+                status,
+                ApplicationStatus.IN_CHECK.value,
+                note="conveyor_in_check",
+            )
+            application.stage_due_at = stage_due_iso()
+            self.repo.save(application)
+            return
+
+        if status == ApplicationStatus.IN_CHECK.value:
+            self._transition(
+                application,
+                status,
+                ApplicationStatus.SCORING.value,
+                note="conveyor_scoring",
+            )
+            application.stage_due_at = stage_due_iso()
+            self.repo.save(application)
+            return
+
+        if status == ApplicationStatus.SCORING.value:
+            self._run_scoring(application)
+            return
+
+        # Not a conveyor-active status
+        return
+
+    def _run_scoring(self, application: ApplicationModel) -> None:
+        client = self.client_service.get_entity(application.client_id)
+        product = self.product_service.get_entity(application.product_id)
+        future_monthly = to_decimal(application.future_monthly or "0")
+        skip_edge = bool(application.clarification_satisfied)
+
+        decision = self.underwriting_service.decide(
+            product_type=product.product_type,
+            client=client,
+            future_monthly=future_monthly,
+            skip_edge=skip_edge,
+        )
+        application.decision_reasons = json.dumps(
+            decision.reasons or decision.edge_signals,
+            ensure_ascii=False,
+        )
+
+        if decision.verdict == Verdict.FAIL:
+            application.stage_due_at = None
+            self._transition(
+                application,
+                ApplicationStatus.SCORING.value,
+                ApplicationStatus.REJECTED.value,
+                note="scoring_fail",
+            )
+            self.repo.save(application)
+            logger.warning(
+                "scoring_rejected application_id=%s reasons=%s",
+                application.id,
+                decision.reasons,
+            )
+            return
+
+        if decision.verdict == Verdict.EDGE and decision.clarification_type is not None:
+            ctype = decision.clarification_type
+            application.clarification_type = ctype.value
+            application.clarification_message = CLARIFICATION_MESSAGES[ctype]
+            application.clarification_satisfied = False
+            application.stage_due_at = None
+            self._transition(
+                application,
+                ApplicationStatus.SCORING.value,
+                ApplicationStatus.CLARIFICATION.value,
+                note=f"edge:{ctype.value}",
+            )
+            self.repo.save(application)
+            logger.info(
+                "scoring_clarification application_id=%s type=%s",
+                application.id,
+                ctype.value,
+            )
+            return
+
+        # PASS
+        if product.product_type == ProductType.IPOTEKA.value:
+            due = datetime.now(UTC) + timedelta(hours=_documents_ttl_hours())
+            application.documents_due_at = due.isoformat()
+            application.documents_provided = False
+            application.stage_due_at = None
+            self._transition(
+                application,
+                ApplicationStatus.SCORING.value,
+                ApplicationStatus.PENDING_DOCUMENTS.value,
+                note="scoring_pass_ipoteka",
+            )
+            self.repo.save(application)
+            logger.info(
+                "scoring_pending_documents application_id=%s",
+                application.id,
+            )
+            return
+
+        application.stage_due_at = None
+        self._transition(
+            application,
+            ApplicationStatus.SCORING.value,
+            ApplicationStatus.APPROVED.value,
+            note="scoring_pass",
+        )
+        self.repo.save(application)
+        self.contract_service.create_from_application(application, product)
+        logger.info("scoring_approved application_id=%s", application.id)
+
+    def _require_clarification(
+        self,
+        application: ApplicationModel,
+        expected: ClarificationType,
+    ) -> None:
+        if application.status != ApplicationStatus.CLARIFICATION.value:
+            raise ConflictError(
+                f"Application status must be CLARIFICATION, got {application.status}",
+                code="invalid_application_status",
+            )
+        if application.clarification_type != expected.value:
+            raise ConflictError(
+                f"Expected clarification type {expected.value}, got {application.clarification_type}",
+                code="invalid_clarification_type",
+            )
+
+    def _validate_and_store_files(
+        self,
+        application: ApplicationModel,
+        files: list[tuple[str, str, bytes, str | None]],
+        *,
+        allowed_roles: set[str],
+        allowed_exts: set[str],
+        min_count: int,
+    ) -> None:
+        if len(files) < min_count:
+            raise ValidationAppError(
+                f"At least {min_count} file(s) required",
+                code="clarification_files_required",
+            )
+        dest_dir = _uploads_root() / application.id
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        uploaded_at = now_iso()
+
+        for role, original_name, content, content_type in files:
+            if role not in allowed_roles:
+                raise ValidationAppError(
+                    f"Unexpected file role {role}",
+                    code="invalid_file_role",
+                )
+            ext = Path(original_name).suffix.lower()
+            if ext not in allowed_exts:
+                raise ValidationAppError(
+                    f"File type {ext or '(none)'} not allowed for this clarification",
+                    code="invalid_file_type",
+                )
+            if not content:
+                raise ValidationAppError("Empty file not allowed", code="empty_file")
+
+            file_id = str(uuid.uuid4())
+            stored_name = f"{role}_{file_id}{ext}"
+            stored_path = dest_dir / stored_name
+            stored_path.write_bytes(content)
+
+            row = ApplicationClarificationFileModel(
+                id=file_id,
+                application_id=application.id,
+                role=role,
+                original_name=original_name,
+                stored_path=str(stored_path),
+                content_type=content_type or MIME_BY_EXT.get(ext),
+                uploaded_at=uploaded_at,
+            )
+            self.repo.add_clarification_file(row)
+
+    def _transition(
+        self,
+        application: ApplicationModel,
+        from_status: str | None,
+        to_status: str,
+        *,
+        note: str | None = None,
+    ) -> None:
+        application.status = to_status
+        self.repo.add_status_event(
+            event_id=str(uuid.uuid4()),
+            application_id=application.id,
+            from_status=from_status,
+            to_status=to_status,
+            note=note,
+        )
 
     def _expire_documents_if_needed(self, application: ApplicationModel) -> ApplicationModel:
         if application.status != ApplicationStatus.PENDING_DOCUMENTS.value:
@@ -248,8 +651,19 @@ class ApplicationService:
         if "documents_ttl_expired" not in reasons:
             reasons.append("documents_ttl_expired")
         application.decision_reasons = json.dumps(reasons, ensure_ascii=False)
-        application.status = ApplicationStatus.REJECTED.value
-        return self.repo.save(application)
+        self._transition(
+            application,
+            ApplicationStatus.PENDING_DOCUMENTS.value,
+            ApplicationStatus.REJECTED.value,
+            note="documents_ttl_expired",
+        )
+        application.stage_due_at = None
+        saved = self.repo.save(application)
+        logger.warning(
+            "documents_ttl_expired application_id=%s status=REJECTED",
+            saved.id,
+        )
+        return saved
 
     @staticmethod
     def _load_reasons(application: ApplicationModel) -> list[str]:
@@ -263,11 +677,31 @@ class ApplicationService:
         value = float(min_rate) + random.random() * span
         return rate(value)
 
-    @staticmethod
-    def _to_out(application: ApplicationModel) -> ApplicationOut:
+    def _to_out(self, application: ApplicationModel) -> ApplicationOut:
         reasons: list[str] = []
         if application.decision_reasons:
             reasons = json.loads(application.decision_reasons)
+
+        events = [
+            StatusEventOut(
+                id=e.id,
+                from_status=ApplicationStatus(e.from_status) if e.from_status else None,
+                to_status=ApplicationStatus(e.to_status),
+                at=e.at,
+                note=e.note,
+            )
+            for e in (application.status_events or [])
+        ]
+        files = [
+            ClarificationFileOut(
+                id=f.id,
+                role=f.role,
+                original_name=f.original_name,
+                content_type=f.content_type,
+                uploaded_at=f.uploaded_at,
+            )
+            for f in (application.clarification_files or [])
+        ]
         return ApplicationOut(
             id=application.id,
             client_id=application.client_id,
@@ -297,4 +731,21 @@ class ApplicationService:
             property_kind=(
                 PropertyKind(application.property_kind) if application.property_kind else None
             ),
+            stage_due_at=application.stage_due_at,
+            clarification_type=(
+                ClarificationType(application.clarification_type)
+                if application.clarification_type
+                else None
+            ),
+            clarification_message=application.clarification_message,
+            clarification_satisfied=bool(application.clarification_satisfied),
+            clarification_monthly_payments=(
+                to_decimal(application.clarification_monthly_payments)
+                if application.clarification_monthly_payments
+                else None
+            ),
+            clarification_obligations_count=application.clarification_obligations_count,
+            created_at=application.created_at,
+            events=events,
+            clarification_files=files,
         )

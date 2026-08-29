@@ -1,4 +1,5 @@
 from decimal import Decimal
+from io import BytesIO
 
 from fastapi.testclient import TestClient
 
@@ -35,6 +36,15 @@ def _register_user(client: TestClient, **overrides) -> dict:
     response = client.post("/users/register", json=payload)
     assert response.status_code == 201, response.text
     return response.json()
+
+
+def _submit_and_drain(client: TestClient, application_id: str) -> dict:
+    submit = client.post(f"/applications/{application_id}/submit")
+    assert submit.status_code == 200, submit.text
+    assert submit.json()["status"] == "SUBMITTED"
+    drained = client.post(f"/applications/{application_id}/conveyor/drain")
+    assert drained.status_code == 200, drained.text
+    return drained.json()
 
 
 def test_health(client: TestClient) -> None:
@@ -223,9 +233,7 @@ def test_credit_approve_creates_contract_and_schedule(client: TestClient) -> Non
     assert app_resp.status_code == 201, app_resp.text
     application_id = app_resp.json()["id"]
 
-    submit = client.post(f"/applications/{application_id}/submit")
-    assert submit.status_code == 200, submit.text
-    body = submit.json()
+    body = _submit_and_drain(client, application_id)
     assert body["status"] == "APPROVED"
     assert body["annual_rate"] is not None
     rate = Decimal(body["annual_rate"])
@@ -256,9 +264,7 @@ def test_loan_reject_low_income(client: TestClient) -> None:
         },
     )
     assert app_resp.status_code == 201
-    submit = client.post(f"/applications/{app_resp.json()['id']}/submit")
-    assert submit.status_code == 200
-    body = submit.json()
+    body = _submit_and_drain(client, app_resp.json()["id"])
     assert body["status"] == "REJECTED"
     assert "loan_income_below_20000" in body["decision_reasons"]
 
@@ -275,8 +281,7 @@ def test_reject_age(client: TestClient) -> None:
             "term": 12,
         },
     )
-    submit = client.post(f"/applications/{app_resp.json()['id']}/submit")
-    body = submit.json()
+    body = _submit_and_drain(client, app_resp.json()["id"])
     assert body["status"] == "REJECTED"
     assert "age_out_of_range" in body["decision_reasons"]
 
@@ -297,8 +302,8 @@ def test_payment_flow_closes_short_loan(client: TestClient) -> None:
             "term": 7,
         },
     )
-    submit = client.post(f"/applications/{app_resp.json()['id']}/submit")
-    assert submit.json()["status"] == "APPROVED", submit.text
+    body = _submit_and_drain(client, app_resp.json()["id"])
+    assert body["status"] == "APPROVED", body
 
     contract_id = client.get(f"/applications/{app_resp.json()['id']}/contract").json()["id"]
     schedule = client.get(f"/contracts/{contract_id}/schedule").json()
@@ -326,9 +331,7 @@ def test_ipoteka_pending_documents_then_confirm(client: TestClient) -> None:
     assert app_resp.status_code == 201, app_resp.text
     application_id = app_resp.json()["id"]
 
-    submit = client.post(f"/applications/{application_id}/submit")
-    assert submit.status_code == 200, submit.text
-    body = submit.json()
+    body = _submit_and_drain(client, application_id)
     assert body["status"] == "PENDING_DOCUMENTS"
     assert body["documents_due_at"] is not None
     assert body["documents_provided"] is False
@@ -349,9 +352,7 @@ def test_ipoteka_decline_documents(client: TestClient) -> None:
         json=_ipoteka_create_payload(person["id"], ipoteka["id"]),
     )
     application_id = app_resp.json()["id"]
-    assert client.post(f"/applications/{application_id}/submit").json()["status"] == (
-        "PENDING_DOCUMENTS"
-    )
+    assert _submit_and_drain(client, application_id)["status"] == "PENDING_DOCUMENTS"
 
     decline = client.post(f"/applications/{application_id}/documents/decline")
     assert decline.status_code == 200
@@ -368,8 +369,7 @@ def test_ipoteka_reject_low_income(client: TestClient) -> None:
         "/applications",
         json=_ipoteka_create_payload(person["id"], ipoteka["id"]),
     )
-    submit = client.post(f"/applications/{app_resp.json()['id']}/submit")
-    body = submit.json()
+    body = _submit_and_drain(client, app_resp.json()["id"])
     assert body["status"] == "REJECTED"
     assert "ipoteka_income_below_100000" in body["decision_reasons"]
 
@@ -384,9 +384,7 @@ def test_ipoteka_documents_ttl_expired(client: TestClient, db_session) -> None:
         json=_ipoteka_create_payload(person["id"], ipoteka["id"]),
     )
     application_id = app_resp.json()["id"]
-    assert client.post(f"/applications/{application_id}/submit").json()["status"] == (
-        "PENDING_DOCUMENTS"
-    )
+    assert _submit_and_drain(client, application_id)["status"] == "PENDING_DOCUMENTS"
 
     row = db_session.get(ApplicationModel, application_id)
     assert row is not None
@@ -398,3 +396,138 @@ def test_ipoteka_documents_ttl_expired(client: TestClient, db_session) -> None:
     body = got.json()
     assert body["status"] == "REJECTED"
     assert "documents_ttl_expired" in body["decision_reasons"]
+
+
+def test_conveyor_stages_and_age_edge_work_proof(client: TestClient) -> None:
+    person = _create_client(client, age=21, income="100000.00", current_load="10000.00")
+    credit = _products(client)["CONSUMER_CREDIT"]
+    app_resp = client.post(
+        "/applications",
+        json={
+            "client_id": person["id"],
+            "product_id": credit["id"],
+            "amount": "50000.00",
+            "term": 12,
+        },
+    )
+    application_id = app_resp.json()["id"]
+    submit = client.post(f"/applications/{application_id}/submit")
+    assert submit.json()["status"] == "SUBMITTED"
+
+    step1 = client.post(f"/applications/{application_id}/conveyor/advance")
+    assert step1.json()["status"] == "IN_CHECK"
+    step2 = client.post(f"/applications/{application_id}/conveyor/advance")
+    assert step2.json()["status"] == "SCORING"
+    step3 = client.post(f"/applications/{application_id}/conveyor/advance")
+    body = step3.json()
+    assert body["status"] == "CLARIFICATION"
+    assert body["clarification_type"] == "WORK_PROOF"
+    assert body["clarification_message"]
+
+    files = client.post(
+        f"/applications/{application_id}/clarification/files",
+        data={"role": "work_proof"},
+        files={
+            "file": ("job.pdf", BytesIO(b"%PDF-1.4 fake"), "application/pdf"),
+        },
+    )
+    assert files.status_code == 200, files.text
+    assert files.json()["status"] == "SCORING"
+
+    final = client.post(f"/applications/{application_id}/conveyor/drain")
+    assert final.json()["status"] == "APPROVED"
+
+
+def test_loan_income_edge_ndfl(client: TestClient) -> None:
+    person = _create_client(client, income="22000.00", current_load="1000.00")
+    loan = _products(client)["MICRO_LOAN"]
+    app_resp = client.post(
+        "/applications",
+        json={
+            "client_id": person["id"],
+            "product_id": loan["id"],
+            "amount": "5000.00",
+            "term": 14,
+        },
+    )
+    body = _submit_and_drain(client, app_resp.json()["id"])
+    assert body["status"] == "CLARIFICATION"
+    assert body["clarification_type"] == "NDFL_2"
+
+    bad = client.post(
+        f"/applications/{body['id']}/clarification/files",
+        data={"role": "ndfl"},
+        files={"file": ("x.png", BytesIO(b"png"), "image/png")},
+    )
+    assert bad.status_code == 400
+    assert bad.json()["error"]["code"] == "invalid_file_type"
+
+    ok = client.post(
+        f"/applications/{body['id']}/clarification/files",
+        data={"role": "ndfl"},
+        files={"file": ("ndfl.pdf", BytesIO(b"%PDF"), "application/pdf")},
+    )
+    assert ok.status_code == 200
+    final = client.post(f"/applications/{body['id']}/conveyor/drain")
+    assert final.json()["status"] == "APPROVED"
+
+
+def test_obligations_edge_form(client: TestClient) -> None:
+    person = _create_client(client, income="100000.00", current_load="60000.00")
+    credit = _products(client)["CONSUMER_CREDIT"]
+    app_resp = client.post(
+        "/applications",
+        json={
+            "client_id": person["id"],
+            "product_id": credit["id"],
+            "amount": "10000.00",
+            "term": 12,
+        },
+    )
+    body = _submit_and_drain(client, app_resp.json()["id"])
+    assert body["status"] == "CLARIFICATION"
+    assert body["clarification_type"] == "OBLIGATIONS"
+
+    clar = client.post(
+        f"/applications/{body['id']}/clarification/obligations",
+        json={"monthly_payments": "60000.00", "obligations_count": 2},
+    )
+    assert clar.status_code == 200, clar.text
+    assert clar.json()["status"] == "SCORING"
+    final = client.post(f"/applications/{body['id']}/conveyor/drain")
+    assert final.json()["status"] == "APPROVED"
+
+
+def test_list_user_applications(client: TestClient) -> None:
+    registered = _register_user(client, email="apps@example.com")
+    user = registered["user"]
+    credit = _products(client)["CONSUMER_CREDIT"]
+    app_resp = client.post(
+        "/applications",
+        json={
+            "client_id": registered["client_id"],
+            "product_id": credit["id"],
+            "amount": "50000.00",
+            "term": 12,
+        },
+    )
+    assert app_resp.status_code == 201
+    listed = client.get(f"/users/{user['id']}/applications")
+    assert listed.status_code == 200
+    assert len(listed.json()) == 1
+    assert listed.json()[0]["id"] == app_resp.json()["id"]
+
+
+def test_client_logs_ingest(client: TestClient) -> None:
+    response = client.post(
+        "/client-logs",
+        json={
+            "level": "WARN",
+            "message": "ui_test_event",
+            "context": {"path": "/products", "status": 400},
+        },
+    )
+    assert response.status_code == 204
+
+    bad = client.post("/client-logs", json={"level": "DEBUG", "message": "nope"})
+    assert bad.status_code == 422

@@ -1,4 +1,5 @@
 import { getSession } from "../lib/session";
+import { logger } from "../lib/logger";
 
 export const API_BASE =
   import.meta.env.VITE_API_BASE ?? "http://localhost:8080";
@@ -18,14 +19,31 @@ export async function apiFetch<T>(
     authHeaders.Authorization = `Bearer ${session.accessToken}`;
   }
 
-  const response = await fetch(`${API_BASE}${path}`, {
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...authHeaders,
-      ...(init?.headers ?? {}),
-    },
-  });
+  const method = (init?.method ?? "GET").toUpperCase();
+  const started = performance.now();
+
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, {
+      ...init,
+      headers: {
+        "Content-Type": "application/json",
+        ...authHeaders,
+        ...(init?.headers ?? {}),
+      },
+    });
+  } catch (err) {
+    const durationMs = Math.round(performance.now() - started);
+    logger.error("http_network_error", {
+      method,
+      path,
+      durationMs,
+      message: err instanceof Error ? err.message : "network_error",
+    });
+    throw err;
+  }
+
+  const durationMs = Math.round(performance.now() - started);
 
   if (!response.ok) {
     let message = `HTTP ${response.status}`;
@@ -37,8 +55,23 @@ export async function apiFetch<T>(
     } catch {
       /* ignore parse errors */
     }
+    const level = response.status >= 500 ? "ERROR" : "WARN";
+    logger[level === "ERROR" ? "error" : "warn"]("http_response_error", {
+      method,
+      path,
+      status: response.status,
+      code,
+      durationMs,
+    });
     throw new Error(`${code}: ${message}`);
   }
+
+  logger.info("http_request", {
+    method,
+    path,
+    status: response.status,
+    durationMs,
+  });
 
   return (await response.json()) as T;
 }

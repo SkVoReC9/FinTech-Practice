@@ -1,8 +1,12 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, File, Form, UploadFile
 from sqlalchemy.orm import Session
 
 from src.application.repo import ApplicationRepo
-from src.application.schemas import ApplicationCreate, ApplicationOut
+from src.application.schemas import (
+    ApplicationCreate,
+    ApplicationOut,
+    ObligationsClarificationIn,
+)
 from src.application.service import ApplicationService
 from src.client.repo import ClientRepo
 from src.client.service import ClientService
@@ -13,7 +17,9 @@ from src.product.service import ProductService
 from src.schedule.repo import ScheduleRepo
 from src.schedule.service import ScheduleService
 from src.shared.db import get_db
+from src.shared.errors import ValidationAppError
 from src.underwriting.service import UnderwritingService
+from src.user.repo import UserRepo
 
 router = APIRouter(prefix="/applications", tags=["applications"])
 
@@ -28,6 +34,7 @@ def get_application_service(db: Session = Depends(get_db)) -> ApplicationService
         product_service=ProductService(ProductRepo(db)),
         underwriting_service=UnderwritingService(),
         contract_service=contract_service,
+        user_repo=UserRepo(db),
     )
 
 
@@ -37,6 +44,19 @@ def create_application(
     service: ApplicationService = Depends(get_application_service),
 ) -> ApplicationOut:
     return service.create(payload)
+
+
+@router.get("", response_model=list[ApplicationOut])
+def list_applications(
+    client_id: str | None = None,
+    service: ApplicationService = Depends(get_application_service),
+) -> list[ApplicationOut]:
+    if not client_id:
+        raise ValidationAppError(
+            "client_id query parameter is required",
+            code="client_id_required",
+        )
+    return service.list_for_client(client_id)
 
 
 @router.get("/{application_id}", response_model=ApplicationOut)
@@ -53,6 +73,52 @@ def submit_application(
     service: ApplicationService = Depends(get_application_service),
 ) -> ApplicationOut:
     return service.submit(application_id)
+
+
+@router.post("/{application_id}/conveyor/advance", response_model=ApplicationOut)
+def advance_conveyor(
+    application_id: str,
+    service: ApplicationService = Depends(get_application_service),
+) -> ApplicationOut:
+    """Advance one conveyor stage (also used by tests / QA to skip delays)."""
+    return service.advance_one(application_id)
+
+
+@router.post("/{application_id}/conveyor/drain", response_model=ApplicationOut)
+def drain_conveyor(
+    application_id: str,
+    service: ApplicationService = Depends(get_application_service),
+) -> ApplicationOut:
+    """Advance until wait/terminal state (tests and QA)."""
+    return service.drain_until_wait(application_id)
+
+
+@router.post("/{application_id}/clarification/obligations", response_model=ApplicationOut)
+def submit_clarification_obligations(
+    application_id: str,
+    payload: ObligationsClarificationIn,
+    service: ApplicationService = Depends(get_application_service),
+) -> ApplicationOut:
+    return service.submit_clarification_obligations(application_id, payload)
+
+
+@router.post("/{application_id}/clarification/files", response_model=ApplicationOut)
+async def submit_clarification_files(
+    application_id: str,
+    role: list[str] = Form(...),
+    file: list[UploadFile] = File(...),
+    service: ApplicationService = Depends(get_application_service),
+) -> ApplicationOut:
+    if len(file) != len(role):
+        raise ValidationAppError(
+            "Each uploaded file must have a matching role form field",
+            code="file_role_mismatch",
+        )
+    packed: list[tuple[str, str, bytes, str | None]] = []
+    for r, upload in zip(role, file, strict=True):
+        content = await upload.read()
+        packed.append((r, upload.filename or "file", content, upload.content_type))
+    return service.submit_clarification_files(application_id, files=packed)
 
 
 @router.post("/{application_id}/documents/confirm", response_model=ApplicationOut)

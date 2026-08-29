@@ -5,6 +5,7 @@ import {
   registerUser,
   type UserOut,
 } from "../api/users";
+import { logger } from "../lib/logger";
 import {
   sessionFromUser,
   setSession,
@@ -52,6 +53,10 @@ export function AuthModal({ open, onClose, onAuthenticated }: Props) {
   function finishWithUser(user: UserOut) {
     const session = sessionFromUser(user);
     setSession(session);
+    logger.info("ui_session_started", {
+      userId: user.id,
+      clientId: user.client_id,
+    });
     onAuthenticated(session);
   }
 
@@ -64,6 +69,7 @@ export function AuthModal({ open, onClose, onAuthenticated }: Props) {
         email: email.trim(),
         secret_code: secretCode.trim(),
       });
+      logger.info("ui_login_ok", { userId: res.user.id });
       finishWithUser(res.user);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Не удалось войти");
@@ -84,6 +90,10 @@ export function AuthModal({ open, onClose, onAuthenticated }: Props) {
         income: income.trim(),
         obligations: obligations.trim(),
       });
+      logger.info("ui_register_ok", {
+        userId: res.user.id,
+        clientId: res.client_id,
+      });
       setPendingUser(res.user);
       setShownSecret(res.secret_code);
     } catch (err) {
@@ -99,6 +109,7 @@ export function AuthModal({ open, onClose, onAuthenticated }: Props) {
     setSubmitting(true);
     try {
       const res = await recoverUser({ email: email.trim() });
+      logger.info("ui_recover_ok", { userId: res.user.id });
       setPendingUser(res.user);
       setShownSecret(res.secret_code);
     } catch (err) {

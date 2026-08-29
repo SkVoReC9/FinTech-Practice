@@ -25,6 +25,10 @@ services:
       CORS_ORIGINS: "http://localhost:5173,http://localhost:80,http://localhost"
       DATABASE_URL: "postgresql+psycopg://fintech:fintech@db:5432/fintech_practice"
       DOCUMENTS_TTL_HOURS: "72"
+      LOG_LEVEL: "INFO"
+      LOG_DIR: "/app/logs"
+    volumes:
+      - ./logs:/app/logs
     depends_on:
       db:
         condition: service_healthy

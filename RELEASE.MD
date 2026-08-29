@@ -1,5 +1,42 @@
 # RELEASE.MD
 
+## 0.1.8 — Асинхронный конвейер заявок + личный кабинет
+
+### Changes
+
+- Статусы конвейера: `SUBMITTED` → `IN_CHECK` → `SCORING` → (`CLARIFICATION`) → `APPROVED` / `REJECTED` / `PENDING_DOCUMENTS`
+- Фоновый worker с задержкой этапа (`CONVEYOR_STAGE_DELAY_SEC`, по умолчанию 5 сек)
+- EDGE-скоринг запрашивает документы: `WORK_PROOF`, `NDFL_2`, `OBLIGATIONS`, `COLLATERAL_EGRN`
+- API: список заявок пользователя/клиента, clarification files/obligations, `conveyor/advance|drain`
+- UI: вкладка «Личный кабинет», список и карточка заявки, опрос статуса, загрузка документов
+- После оформления продукта: create + submit; ссылка в ЛК
+- Миграция Alembic `c3d4e5f6a7b8`; зависимость `python-multipart`
+
+### Impact for QA
+
+- `submit` сразу возвращает **`SUBMITTED`**, не финальное решение — ждать конвейер или вызвать `/conveyor/drain`
+- Воспроизвести EDGE: возраст 21 / доход LOAN 22k / нагрузка 60% / ипотека free-income 50–60%
+- Проверить отказ неверного формата файла (например PNG для 2-НДФЛ → `invalid_file_type`)
+- В ЛК: смена статусов ~каждые 5 сек; блок clarification по типу; IPOTEKA confirm/decline
+- Нужен `alembic upgrade head` / пересборка Docker; файлы в `uploads/` (gitignore)
+
+## 0.1.7 — Логирование API + Frontend
+
+### Changes
+
+- API: структурированные логи в **stdout** и файл `logs/app.log` (уровни INFO / WARNING / ERROR)
+- HTTP middleware: method, path, status, duration; `AppError` и необработанные исключения
+- Бизнес-события в сервисах: user / client / application / contract / payment
+- UI: logger в консоль браузера + отправка в `POST /client-logs` (те же файл/stdout на API)
+- Env: `LOG_LEVEL`, `LOG_DIR`, `LOG_FILE`, `LOG_TO_FILE`
+
+### Impact for QA
+
+- Смотреть логи: консоль `uvicorn` / `docker compose logs api` **и** файл `logs/app.log` (volume в Compose)
+- Ошибки UI (failed fetch, auth, create application) появляются в том же файле с префиксом `frontend`
+- Секретный код в логи **не** пишется
+- Тесты не пишут файл (`TESTING=1`)
+
 ## 0.1.6 — Пользователи + оформление заявки из UI
 
 ### Changes

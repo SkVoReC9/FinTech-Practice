@@ -9,6 +9,9 @@ from src.schedule.service import ScheduleService
 from src.shared.annuity import PeriodUnit
 from src.shared.decimal_utils import rate, to_decimal
 from src.shared.errors import ConflictError
+from src.shared.logging_setup import get_logger
+
+logger = get_logger("contract")
 
 
 class ContractService:
@@ -55,6 +58,13 @@ class ContractService:
             periods=saved.term,
             unit=unit,
         )
+        logger.info(
+            "contract_created contract_id=%s application_id=%s client_id=%s amount=%s",
+            saved.id,
+            saved.application_id,
+            saved.client_id,
+            saved.amount,
+        )
         return self._to_out(saved)
 
     def get(self, contract_id: str) -> ContractOut:
@@ -66,7 +76,9 @@ class ContractService:
     def mark_closed(self, contract_id: str) -> ContractOut:
         contract = self.repo.get_by_id(contract_id)
         contract.status = ContractStatus.CLOSED.value
-        return self._to_out(self.repo.save(contract))
+        saved = self.repo.save(contract)
+        logger.info("contract_closed contract_id=%s", saved.id)
+        return self._to_out(saved)
 
     @staticmethod
     def _to_out(contract: ContractModel) -> ContractOut:

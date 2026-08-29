@@ -1,3 +1,4 @@
+import asyncio
 import os
 from contextlib import asynccontextmanager
 
@@ -20,7 +21,12 @@ from src.schedule.repo import ScheduleRepo
 from src.schedule.service import ScheduleService
 from src.shared.db import SessionLocal, get_db, init_db
 from src.shared.errors import AppError, NotFoundError
+from src.shared.http_logging import RequestLoggingMiddleware
+from src.shared.http_logging import router as client_logs_router
+from src.shared.logging_setup import get_logger, setup_logging
 from src.user.handler import router as user_router
+
+logger = get_logger("api")
 
 
 def _cors_origins() -> list[str]:
@@ -33,6 +39,7 @@ def _cors_origins() -> list[str]:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    setup_logging()
     if os.getenv("TESTING") != "1":
         init_db()
         db = SessionLocal()
@@ -40,11 +47,25 @@ async def lifespan(_app: FastAPI):
             seed_products(db)
         finally:
             db.close()
+
+    stop = asyncio.Event()
+    task: asyncio.Task | None = None
+    if os.getenv("TESTING") != "1":
+        from src.application.conveyor import conveyor_loop
+
+        task = asyncio.create_task(conveyor_loop(stop))
+
     yield
+
+    stop.set()
+    if task is not None:
+        await task
 
 
 app = FastAPI(title="FinTech QA Practice", version="0.1.0", lifespan=lifespan)
 
+# CORS outermost; request logging sees responses after CORS.
+app.add_middleware(RequestLoggingMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_cors_origins(),
@@ -60,13 +81,36 @@ app.include_router(application_router)
 app.include_router(contract_router)
 app.include_router(schedule_router)
 app.include_router(payment_router)
+app.include_router(client_logs_router)
 
 
 @app.exception_handler(AppError)
-async def app_error_handler(_request: Request, exc: AppError) -> JSONResponse:
+async def app_error_handler(request: Request, exc: AppError) -> JSONResponse:
+    msg = (
+        f"app_error code={exc.code} status={exc.status_code} "
+        f"path={request.url.path} message={exc.message}"
+    )
+    if exc.status_code >= 500:
+        logger.error(msg)
+    else:
+        logger.warning(msg)
     return JSONResponse(
         status_code=exc.status_code,
         content={"error": {"code": exc.code, "message": exc.message}},
+    )
+
+
+@app.exception_handler(Exception)
+async def unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:
+    logger.exception(
+        "unhandled_error path=%s type=%s message=%s",
+        request.url.path,
+        type(exc).__name__,
+        exc,
+    )
+    return JSONResponse(
+        status_code=500,
+        content={"error": {"code": "internal_error", "message": "Internal server error"}},
     )
 
 

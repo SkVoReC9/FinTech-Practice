@@ -1,6 +1,9 @@
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
+from src.application.handler import get_application_service
+from src.application.schemas import ApplicationOut
+from src.application.service import ApplicationService
 from src.client.repo import ClientRepo
 from src.client.service import ClientService
 from src.shared.db import get_db
@@ -45,6 +48,14 @@ def recover_user(
     service: UserService = Depends(get_user_service),
 ) -> UserRecoverOut:
     return service.recover(payload)
+
+
+@router.get("/{user_id}/applications", response_model=list[ApplicationOut])
+def list_user_applications(
+    user_id: str,
+    service: ApplicationService = Depends(get_application_service),
+) -> list[ApplicationOut]:
+    return service.list_for_user(user_id)
 
 
 @router.get("/{user_id}", response_model=UserOut)

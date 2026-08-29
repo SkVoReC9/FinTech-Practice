@@ -5,6 +5,7 @@ import {
   getSession,
   type Session,
 } from "../lib/session";
+import { logger } from "../lib/logger";
 
 export function useSession(): {
   session: Session | null;
@@ -24,6 +25,9 @@ export function useSession(): {
 
   return {
     session,
-    logout: () => clearSession(),
+    logout: () => {
+      logger.info("ui_logout");
+      clearSession();
+    },
   };
 }

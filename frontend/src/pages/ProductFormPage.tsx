@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import {
   createApplication,
+  submitApplication,
   type ApplicationCreate,
 } from "../api/applications";
 import { listProducts, type Product } from "../api/products";
@@ -17,6 +18,7 @@ import {
   midAnnualRate,
 } from "../lib/productDisplay";
 import { getSession, type Session } from "../lib/session";
+import { logger } from "../lib/logger";
 
 export type ProductApplyValues = {
   amount: string;
@@ -135,7 +137,14 @@ export function ProductFormPage() {
       if (values.property_kind != null) payload.property_kind = values.property_kind;
 
       const app = await createApplication(payload);
-      setAcceptedId(app.id);
+      const submitted = await submitApplication(app.id);
+      logger.info("ui_application_created", {
+        applicationId: submitted.id,
+        productId: product.id,
+        clientId: session.clientId,
+        status: submitted.status,
+      });
+      setAcceptedId(submitted.id);
     } catch (err) {
       setSubmitError(
         err instanceof Error ? err.message : "Не удалось создать заявку",

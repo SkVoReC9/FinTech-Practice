@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import { createApplication } from "../api/applications";
 import { createClient } from "../api/clients";
 import type { Product } from "../api/products";
+import { logger } from "../lib/logger";
 
 type Props = {
   product: Product;
@@ -37,6 +38,10 @@ export function ApplicationForm({ product, onCancel, onAccepted }: Props) {
         product_id: product.id,
         amount,
         term: Number(term),
+      });
+      logger.info("ui_application_created", {
+        productId: product.id,
+        clientId: client.id,
       });
       onAccepted();
     } catch (err) {

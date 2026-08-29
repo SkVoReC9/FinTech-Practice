@@ -1,18 +1,20 @@
-import { Link } from "react-router-dom";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useSession } from "../lib/useSession";
 
-const TABS = [
-  "Кредиты",
-  "Займы",
-  "Ипотека",
-  "Автокредит",
-  "Работа с обращениями",
-  "Документы",
-  "Личный кабинет",
-] as const;
+const TABS: { label: string; to?: string }[] = [
+  { label: "Кредиты", to: "/" },
+  { label: "Займы" },
+  { label: "Ипотека" },
+  { label: "Автокредит" },
+  { label: "Работа с обращениями" },
+  { label: "Документы" },
+  { label: "Личный кабинет", to: "/profile" },
+];
 
 export function AppHeader() {
   const { session, logout } = useSession();
+  const location = useLocation();
+  const navigate = useNavigate();
 
   return (
     <header className="site-header">
@@ -35,17 +37,35 @@ export function AppHeader() {
         <p className="tagline">Подбор кредита и займа для практики QA</p>
       </div>
       <nav className="nav-tabs" aria-label="Разделы">
-        {TABS.map((label) => (
-          <button
-            key={label}
-            type="button"
-            className="nav-tab"
-            disabled
-            title="Скоро"
-          >
-            {label}
-          </button>
-        ))}
+        {TABS.map((tab) => {
+          if (!tab.to) {
+            return (
+              <button
+                key={tab.label}
+                type="button"
+                className="nav-tab"
+                disabled
+                title="Скоро"
+              >
+                {tab.label}
+              </button>
+            );
+          }
+          const active =
+            tab.to === "/"
+              ? location.pathname === "/"
+              : location.pathname.startsWith(tab.to);
+          return (
+            <button
+              key={tab.label}
+              type="button"
+              className={`nav-tab${active ? " nav-tab-active" : ""}`}
+              onClick={() => navigate(tab.to!)}
+            >
+              {tab.label}
+            </button>
+          );
+        })}
       </nav>
     </header>
   );

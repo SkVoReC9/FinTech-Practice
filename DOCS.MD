@@ -41,6 +41,42 @@ SQLite в локальном Poetry-режиме: `fintech_practice.db` (по у
 CORS: переменная `CORS_ORIGINS`.  
 `DATABASE_URL` в Compose: `postgresql+psycopg://fintech:fintech@db:5432/fintech_practice`
 
+### Логирование
+
+Логи пишутся **в stdout и в файл** (уровни: `INFO`, `WARNING`/`WARN`, `ERROR`).
+
+| Параметр | По умолчанию | Описание |
+|----------|--------------|----------|
+| `LOG_LEVEL` | `INFO` | Минимальный уровень (`INFO` / `WARN` / `ERROR`) |
+| `LOG_DIR` | `logs` | Каталог для файла |
+| `LOG_FILE` | `logs/app.log` | Путь к файлу (ротация 5 MB × 3) |
+| `LOG_TO_FILE` | `1` | `0` — только stdout |
+
+**Что логируется (API):**
+- HTTP: method, path, status, duration (`/health` пропущен)
+- Бизнес: регистрация/вход/recover, клиент, заявка (create/submit/documents), контракт, платёж
+- Ошибки: `AppError` (WARN), необработанные исключения (ERROR + traceback)
+
+**Что логируется (Frontend):**
+- Консоль браузера (`[fintech]`)
+- Зеркало в API через `POST /client-logs` → тот же `logs/app.log`
+- HTTP через `apiFetch`, auth/заявка, `window.onerror` / unhandledrejection
+
+Локально: `tail -f logs/app.log`  
+Docker: volume `./logs:/app/logs`, либо `docker compose logs -f api`
+
+#### `POST /client-logs` → 204
+
+```json
+{
+  "level": "INFO",
+  "message": "ui_login_ok",
+  "context": { "userId": "..." }
+}
+```
+
+`level`: `INFO` | `WARN` | `ERROR`. Секретный код и пароли в логи не попадают.
+
 Первый запуск / сброс данных:
 
 ```bash
@@ -108,61 +144,78 @@ docker compose up --build
 
 | Сущность | Значения | Примечание |
 |----------|----------|------------|
-| Заявка | `DRAFT` → (`SUBMITTED`) → `APPROVED` \| `REJECTED` \| `PENDING_DOCUMENTS` | Создание = `DRAFT`. Submit только из `DRAFT`. Для IPOTEKA при прохождении скоринга — `PENDING_DOCUMENTS` (контракт ещё нет) |
+| Заявка | `DRAFT` → `SUBMITTED` → `IN_CHECK` → `SCORING` → (`CLARIFICATION`) → `APPROVED` \| `REJECTED` \| `PENDING_DOCUMENTS` | Асинхронный конвейер с задержками; `CLARIFICATION` — запрос доп. документов; IPOTEKA после PASS → `PENDING_DOCUMENTS` |
 | Контракт | `ACTIVE`, `CLOSED` | При одобрении — `ACTIVE`; после полной оплаты — `CLOSED` |
 | Платёж графика | `PENDING`, `PARTIALLY_PAID`, `PAID` | |
 
-## Движок правил (на `POST /applications/{id}/submit`)
+## Асинхронный кредитный конвейер
 
-Порядок:
+`POST /applications/{id}/submit` **только** ставит заявку в конвейер: статус `SUBMITTED`, назначаются `annual_rate` / `future_monthly`, `stage_due_at = now + delay`.
 
-1. Назначить случайный `annual_rate` в диапазоне продукта
-2. Посчитать аннуитетный платёж `P`; `future_monthly = P` (MONTH: CREDIT/CARD/AUTOCREDIT/IPOTEKA) или `P * 30` (DAY: LOAN)
-3. Проверить правила
+Фоновый worker (lifespan) раз в ~1 с двигает заявки с истёкшим `stage_due_at`:
 
-Общие правила (CREDIT, LOAN, CARD, AUTOCREDIT):
+`SUBMITTED` → `IN_CHECK` → `SCORING` → решение.
 
-| Правило | Отказ, если | Код в `decision_reasons` |
-|---------|-------------|--------------------------|
+| Env | По умолчанию | Описание |
+|-----|--------------|----------|
+| `CONVEYOR_STAGE_DELAY_SEC` | `5` | Задержка между этапами (сек) |
+| `UPLOADS_DIR` | `uploads` | Корень загрузок clarification-файлов |
+| `DOCUMENTS_TTL_HOURS` | `72` | TTL для IPOTEKA `PENDING_DOCUMENTS` |
+
+Для QA/тестов: `POST /applications/{id}/conveyor/advance` (один шаг), `POST /applications/{id}/conveyor/drain` (дождаться wait/terminal). При `TESTING=1` фоновый loop не стартует.
+
+### Движок правил (на этапе `SCORING`)
+
+Вердикт: `PASS` | `EDGE` | `FAIL`.
+
+**FAIL** (жёсткий отказ):
+
+| Правило | Отказ, если | Код |
+|---------|-------------|-----|
 | Возраст | `age < 20` или `age > 70` | `age_out_of_range` |
 | Доход | `income <= 0` | `income_not_positive` |
 | Текущая нагрузка | `current_load / income > 0.65` | `current_load_exceeds_65_percent` |
 | Свободный доход 25% | `(current_load + future_monthly) / income > 0.75` | `free_income_below_25_percent` |
+| LOAN мин. доход | `income < 20000` | `loan_income_below_20000` |
+| IPOTEKA мин. доход | `income < 100000` | `ipoteka_income_below_100000` |
+| IPOTEKA своб. доход 40% | ratio `>= 0.60` | `ipoteka_free_income_below_40_percent` |
 
-AUTOCREDIT использует те же правила нагрузки, что и CREDIT.
+**EDGE** (запрос документов → `CLARIFICATION`), приоритет типа: `WORK_PROOF` → `NDFL_2` → `OBLIGATIONS` / `COLLATERAL_EGRN`:
 
-Только для LOAN:
+| Сигнал | Зона | `clarification_type` | Что сдать |
+|--------|------|----------------------|-----------|
+| Возраст | 20–22 или 68–70 | `WORK_PROOF` | Документы о работе: PDF, JPEG, Word |
+| LOAN / IPOTEKA доход | `[20000, 25000)` / `[100000, 120000)` | `NDFL_2` | 2-НДФЛ: PDF, Word |
+| Нагрузка / своб. доход (не ипотека) | load `[0.55, 0.65]` или free `(0.65, 0.75]` | `OBLIGATIONS` | JSON: платежи + число обязательств |
+| IPOTEKA free-income | `[0.50, 0.60)` | `COLLATERAL_EGRN` | Файлы `collateral` + `egrn` (PDF/JPEG/Word) |
 
-| Правило | Отказ, если | Код |
-|---------|-------------|-----|
-| Минимальный доход | `income < 20000` | `loan_income_below_20000` |
+После сдачи документов статус снова `SCORING` (с delay). Повторный EDGE не зацикливается — второй проход только `PASS`/`FAIL`.
 
-Только для IPOTEKA (порог 25% **не** применяется):
+**PASS**:
 
-| Правило | Отказ, если | Код |
-|---------|-------------|-----|
-| Минимальный доход | `income < 100000` | `ipoteka_income_below_100000` |
-| Свободный доход 40% | `(current_load + future_monthly) / income >= 0.60` | `ipoteka_free_income_below_40_percent` |
-| Возраст / доход ≤ 0 / нагрузка 65% | как общие | те же коды |
+- не IPOTEKA → `APPROVED` + контракт/график
+- IPOTEKA → `PENDING_DOCUMENTS` (`documents_due_at`)
 
-`credit_rating` хранится, в решениях v1 не используется.
+### Уточнения (CLARIFICATION)
 
-После скоринга:
+| Метод | Путь | Тело |
+|-------|------|------|
+| POST | `/applications/{id}/clarification/obligations` | JSON `{ "monthly_payments": "123.45", "obligations_count": 2 }` |
+| POST | `/applications/{id}/clarification/files` | `multipart/form-data`: повторяющиеся поля `role` + `file` (`work_proof` / `ndfl` / `collateral`+`egrn`) |
 
-- отказ правил → `REJECTED`
-- CREDIT / LOAN / CARD / AUTOCREDIT и pass → `APPROVED` + контракт и график
-- IPOTEKA и pass → `PENDING_DOCUMENTS`, `documents_due_at = now + TTL` (по умолчанию **72 часа**, env `DOCUMENTS_TTL_HOURS`); контракт не создаётся
+| HTTP | code |
+|------|------|
+| 400 | `invalid_file_type`, `clarification_files_required`, `file_role_mismatch`, `empty_file` |
+| 409 | `invalid_application_status`, `invalid_clarification_type` |
 
-### Документы (IPOTEKA)
+### Документы (IPOTEKA, после PASS)
 
 | Метод | Путь | Поведение |
 |-------|------|-----------|
-| POST | `/applications/{id}/documents/confirm` | из `PENDING_DOCUMENTS` → `APPROVED` + контракт/график, `documents_provided=true` |
-| POST | `/applications/{id}/documents/decline` | из `PENDING_DOCUMENTS` → `REJECTED`, в reasons `documents_declined` |
+| POST | `/applications/{id}/documents/confirm` | из `PENDING_DOCUMENTS` → `APPROVED` + контракт/график |
+| POST | `/applications/{id}/documents/decline` | → `REJECTED`, reason `documents_declined` |
 
-На `GET /applications/{id}` и перед confirm/decline: если TTL истёк → `REJECTED` + `documents_ttl_expired`.
-
-Поля ответа заявки дополнительно: `documents_due_at`, `documents_provided`.
+TTL на GET / confirm / decline → `REJECTED` + `documents_ttl_expired`.
 
 ## Спецификация API
 
@@ -324,14 +377,32 @@ AUTOCREDIT использует те же правила нагрузки, чт�
 |------|------|
 | 404 | `application_not_found` |
 
+#### `GET /applications?client_id=` → 200
+
+Список заявок клиента.
+
+#### `GET /users/{user_id}/applications` → 200
+
+Список заявок пользователя (через `user.client_id`).
+
 #### `POST /applications/{application_id}/submit` → 200
 
-Тело пустое. Ответ: `ApplicationOut` со статусом `APPROVED` \| `REJECTED` \| `PENDING_DOCUMENTS` (IPOTEKA), заполненными `annual_rate`, `future_monthly`, `decision_reasons`.
+Тело пустое. Ответ: `ApplicationOut` со статусом **`SUBMITTED`**, заполненными `annual_rate`, `future_monthly`, `stage_due_at`. Дальше — конвейер.
 
 | HTTP | code |
 |------|------|
 | 409 | `invalid_application_status` (не `DRAFT`) |
 | 404 | `application_not_found` |
+
+#### `POST /applications/{application_id}/conveyor/advance` → 200
+
+Один шаг конвейера (QA).
+
+#### `POST /applications/{application_id}/conveyor/drain` → 200
+
+Прогон до `CLARIFICATION` / `PENDING_DOCUMENTS` / `APPROVED` / `REJECTED` (QA/тесты).
+
+`ApplicationOut` дополнительно: `stage_due_at`, `clarification_type`, `clarification_message`, `clarification_satisfied`, `clarification_monthly_payments`, `clarification_obligations_count`, `created_at`, `events[]`, `clarification_files[]`.
 
 #### `GET /applications/{application_id}/contract` → 200
 
@@ -416,6 +487,8 @@ npm run dev
 |------|--------|
 | `/` | Каталог: плитки продуктов с картинками |
 | `/products/:productId` | Форма продукта + предложения + **Оформить заявку** (auth при необходимости) |
+| `/profile` | Личный кабинет: список заявок пользователя |
+| `/profile/applications/:applicationId` | Карточка заявки: статус, таймлайн, clarification / документы IPOTEKA |
 
 Картинки: `frontend/public/products/` (`credit`, `loan`, `card`, `autocredit`, `ipoteka`).
 
@@ -434,24 +507,25 @@ npm run dev
 ### Auth и заявка (UI)
 
 1. Кнопка **Оформить заявку** на форме продукта.
-2. Если в `localStorage` есть сессия (`fintech_session`) — сразу `POST /applications` с `client_id` из сессии.
+2. Если в `localStorage` есть сессия (`fintech_session`) — `POST /applications` + `POST .../submit` (конвейер).
 3. Иначе модалка: **Вход** / **Регистрация** / **Восстановление**.
 4. После регистрации/восстановления UI один раз показывает `secret_code` — его нужно сохранить.
 5. В хедере: email + **Выйти**.
 6. Поле `accessToken` в сессии зарезервировано под будущий JWT (сейчас `null`).
 
-### Что доступно в v0.1.6
+### Что доступно в v0.1.8
 
 - Каталог из `GET /products` (5 плиток)
 - Формы продуктов + подсветка офферов
 - Регистрация/вход/recover пользователей
-- Создание заявки из UI после auth
-- Полоса партнёров на `/`
+- Создание + submit заявки из UI (конвейер)
+- Личный кабинет: список заявок, карточка, таймлайн, clarification (файлы / обязательства), IPOTEKA documents
+- Асинхронный конвейер статусов с EDGE-запросом документов
+- Логирование API + UI (stdout + `logs/app.log`, `POST /client-logs`)
 
 ### Что недоступно
 
-- Вкладки навигации — disabled
-- Submit заявки / документы IPOTEKA из UI (только create `DRAFT`)
-- Полноценный личный кабинет
-- Показ решения, контракта, графика, платежей
+- Часть вкладок навигации — disabled (кроме каталога и ЛК)
+- Показ контракта / графика / платежей в UI
 - Рассылка кода на почту (recover отдаёт код в API)
+- Редактирование профиля пользователя
