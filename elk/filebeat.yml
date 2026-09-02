@@ -1,0 +1,36 @@
+# Ship API container stdout/stderr into Elasticsearch (как в awesomeProject).
+filebeat.inputs:
+  - type: container
+    paths:
+      - "/var/lib/docker/containers/*/*.log"
+    processors:
+      - add_docker_metadata:
+          host: "unix:///var/run/docker.sock"
+      # Compose: fintech-practice-api-1
+      - drop_event.when.not.contains:
+          container.name: "-api-"
+      # Формат API: 2026-08-29T14:06:00 INFO [fintech.http] ...
+      - dissect:
+          tokenizer: "%{log_timestamp} %{log_level} [%{logger}] %{log_message}"
+          field: "message"
+          target_prefix: ""
+          ignore_failure: true
+
+processors:
+  - drop_fields:
+      fields: ["agent", "ecs", "host", "input", "log"]
+      ignore_missing: true
+  - add_fields:
+      target: ""
+      fields:
+        project: fintech-practice
+
+# Data stream filebeat-* — из коробки на ES 8
+output.elasticsearch:
+  hosts: ["http://elasticsearch:9200"]
+
+setup.kibana:
+  host: "http://kibana:5601"
+
+logging.level: info
+logging.to_stderr: true

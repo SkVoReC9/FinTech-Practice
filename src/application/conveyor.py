@@ -13,11 +13,11 @@ logger = get_logger("conveyor")
 
 
 def stage_delay_seconds() -> int:
-    raw = os.getenv("CONVEYOR_STAGE_DELAY_SEC", "5")
+    raw = os.getenv("CONVEYOR_STAGE_DELAY_SEC", "25")
     try:
         return max(0, int(raw))
     except ValueError:
-        return 5
+        return 25
 
 
 def stage_due_iso(*, delay_sec: int | None = None) -> str:

@@ -3,15 +3,35 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import {
   confirmDocuments,
   declineDocuments,
+  disburseApplication,
   getApplication,
+  refuseApplication,
   submitApplication,
   submitClarificationFiles,
   submitObligationsClarification,
   type ApplicationOut,
 } from "../api/applications";
+import {
+  earlyRepayFromBalance,
+  getContractByApplication,
+  getEarlyRepaymentQuote,
+  getSchedule,
+  payFromBalance,
+  type ContractOut,
+  type EarlyRepaymentQuote,
+  type ScheduleItem,
+} from "../api/contracts";
+import { getUser, topUpPaymentBalance, type UserOut } from "../api/users";
 import { listProducts, type Product } from "../api/products";
-import { formatMoney } from "../lib/productDisplay";
+import { CardTopUpForm } from "../components/CardTopUpForm";
+import {
+  ConveyorLoader,
+  isConveyorActive,
+} from "../components/ConveyorLoader";
+import { formatMoney, formatRate } from "../lib/productDisplay";
 import { useSession } from "../lib/useSession";
+
+type RepayTab = "schedule" | "early";
 
 const STATUS_LABEL: Record<string, string> = {
   DRAFT: "Черновик",
@@ -21,10 +41,12 @@ const STATUS_LABEL: Record<string, string> = {
   CLARIFICATION: "Нужны документы",
   PENDING_DOCUMENTS: "Документы по ипотеке",
   APPROVED: "Одобрена",
+  DEPOSIT_LOAN: "Деньги выданы",
   REJECTED: "Отклонена",
+  REJECTED_BY_USER: "Отказ клиента",
 };
 
-const POLL_MS = 2500;
+const POLL_MS = 2000;
 
 export function ApplicationDetailPage() {
   const { applicationId } = useParams<{ applicationId: string }>();
@@ -41,6 +63,14 @@ export function ApplicationDetailPage() {
   const [ndflFile, setNdflFile] = useState<File | null>(null);
   const [collateralFile, setCollateralFile] = useState<File | null>(null);
   const [egrnFile, setEgrnFile] = useState<File | null>(null);
+  const [contract, setContract] = useState<ContractOut | null>(null);
+  const [schedule, setSchedule] = useState<ScheduleItem[]>([]);
+  const [userBalances, setUserBalances] = useState<UserOut | null>(null);
+  const [showTopUp, setShowTopUp] = useState(false);
+  const [repayTab, setRepayTab] = useState<RepayTab>("schedule");
+  const [earlyQuote, setEarlyQuote] = useState<EarlyRepaymentQuote | null>(null);
+  const [earlyAmount, setEarlyAmount] = useState("");
+
 
   const load = useCallback(async () => {
     if (!applicationId) return;
@@ -48,7 +78,24 @@ export function ApplicationDetailPage() {
     setApp(data);
     const products = await listProducts();
     setProduct(products.find((p) => p.id === data.product_id) ?? null);
-  }, [applicationId]);
+    if (session?.userId) {
+      const user = await getUser(session.userId);
+      setUserBalances(user);
+    }
+    if (data.status === "DEPOSIT_LOAN") {
+      try {
+        const c = await getContractByApplication(applicationId);
+        setContract(c);
+        setSchedule(await getSchedule(c.id));
+      } catch {
+        setContract(null);
+        setSchedule([]);
+      }
+    } else {
+      setContract(null);
+      setSchedule([]);
+    }
+  }, [applicationId, session?.userId]);
 
   useEffect(() => {
     if (!session) {
@@ -72,13 +119,20 @@ export function ApplicationDetailPage() {
 
   useEffect(() => {
     if (!app) return;
-    const active = ["SUBMITTED", "IN_CHECK", "SCORING"].includes(app.status);
-    if (!active) return;
+    if (!isConveyorActive(app.status)) return;
     const t = window.setInterval(() => {
       void load().catch(() => undefined);
     }, POLL_MS);
     return () => window.clearInterval(t);
   }, [app, load]);
+
+  useEffect(() => {
+    if (repayTab !== "early" || !contract || app?.status !== "DEPOSIT_LOAN") {
+      return;
+    }
+    void loadEarlyQuote();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- refresh quote on tab/contract
+  }, [repayTab, contract?.id, app?.status]);
 
   async function onSubmitDraft() {
     if (!app) return;
@@ -128,6 +182,124 @@ export function ApplicationDetailPage() {
     }
   }
 
+  async function onDisburse() {
+    if (!app) return;
+    setBusy(true);
+    setActionError(null);
+    try {
+      await disburseApplication(app.id);
+      await load();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Ошибка выдачи");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onRefuse() {
+    if (!app) return;
+    setBusy(true);
+    setActionError(null);
+    try {
+      const updated = await refuseApplication(app.id);
+      setApp(updated);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Ошибка отказа");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onTopUp(amount: string) {
+    if (!session) return;
+    const updated = await topUpPaymentBalance(session.userId, amount);
+    setUserBalances(updated);
+    setShowTopUp(false);
+  }
+
+  function needsTopUp(needed: number): boolean {
+    const bal = Number(userBalances?.payment_balance ?? 0);
+    return !(bal >= needed);
+  }
+
+  async function onPayInstallment(item: ScheduleItem) {
+    if (!session || !contract) return;
+    const due = Number(
+      item.remaining_due ??
+        Number(item.payment_amount) - Number(item.paid_amount),
+    );
+    if (!(due > 0)) return;
+    if (needsTopUp(due)) {
+      setShowTopUp(true);
+      setActionError(
+        `Недостаточно платёжного баланса (нужно ${formatMoney(due.toFixed(2))}). Пополните баланс.`,
+      );
+      return;
+    }
+    setBusy(true);
+    setActionError(null);
+    try {
+      await payFromBalance(contract.id, {
+        amount: due.toFixed(2),
+        user_id: session.userId,
+      });
+      await load();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Ошибка оплаты";
+      setActionError(msg);
+      if (msg.includes("insufficient_payment_balance")) {
+        setShowTopUp(true);
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function loadEarlyQuote() {
+    if (!contract) return;
+    try {
+      const quote = await getEarlyRepaymentQuote(contract.id);
+      setEarlyQuote(quote);
+      if (!earlyAmount) {
+        setEarlyAmount(quote.max_amount);
+      }
+    } catch {
+      setEarlyQuote(null);
+    }
+  }
+
+  async function onEarlyRepay(e: FormEvent) {
+    e.preventDefault();
+    if (!session || !contract) return;
+    const amount = Number(earlyAmount);
+    if (!(amount > 0)) return;
+    if (needsTopUp(amount)) {
+      setShowTopUp(true);
+      setActionError(
+        `Недостаточно платёжного баланса (нужно ${formatMoney(amount.toFixed(2))}). Пополните баланс.`,
+      );
+      return;
+    }
+    setBusy(true);
+    setActionError(null);
+    try {
+      await earlyRepayFromBalance(contract.id, {
+        amount: amount.toFixed(2),
+        user_id: session.userId,
+      });
+      await load();
+      await loadEarlyQuote();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Ошибка досрочного погашения";
+      setActionError(msg);
+      if (msg.includes("insufficient_payment_balance")) {
+        setShowTopUp(true);
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
   if (error) {
     return (
       <section className="panel">
@@ -152,7 +324,11 @@ export function ApplicationDetailPage() {
           <p className="muted">
             <Link to="/profile">← Мои заявки</Link>
           </p>
-          <h2>{product?.name ?? "Заявка"}</h2>
+          <h2>
+            {app.offer_snapshot
+              ? `${app.offer_snapshot.lender_name}: ${app.offer_snapshot.title}`
+              : (product?.name ?? "Заявка")}
+          </h2>
           <p className="muted">
             ID: <code>{app.id}</code>
           </p>
@@ -162,9 +338,86 @@ export function ApplicationDetailPage() {
         </span>
       </div>
 
+      {isConveyorActive(app.status) ? (
+        <ConveyorLoader
+          status={app.status}
+          productCode={
+            product?.code ?? app.offer_snapshot?.product_code ?? null
+          }
+          productType={
+            product?.product_type ?? app.offer_snapshot?.product_type ?? null
+          }
+        />
+      ) : null}
+
+      {app.offer_snapshot ? (
+        <div className="offer-snapshot-box">
+          <h3 className="profile-section-title">Предложение на момент подачи</h3>
+          <dl className="detail-grid">
+            <div>
+              <dt>Продукт</dt>
+              <dd>{app.offer_snapshot.product_name}</dd>
+            </div>
+            <div>
+              <dt>Описание продукта</dt>
+              <dd>{app.offer_snapshot.product_description}</dd>
+            </div>
+            <div>
+              <dt>Лимиты продукта</dt>
+              <dd>
+                {formatMoney(app.offer_snapshot.product_min_amount)} –{" "}
+                {formatMoney(app.offer_snapshot.product_max_amount)}
+                {" · "}
+                {app.offer_snapshot.product_min_term}–
+                {app.offer_snapshot.product_max_term}{" "}
+                {app.offer_snapshot.product_term_unit === "DAY" ? "дн." : "мес."}
+              </dd>
+            </div>
+            <div>
+              <dt>Ставка продукта</dt>
+              <dd>
+                {formatRate(app.offer_snapshot.product_min_annual_rate)}–
+                {formatRate(app.offer_snapshot.product_max_annual_rate)}%
+              </dd>
+            </div>
+            <div>
+              <dt>Банк / МФО</dt>
+              <dd>{app.offer_snapshot.lender_name}</dd>
+            </div>
+            <div>
+              <dt>Предложение</dt>
+              <dd>{app.offer_snapshot.title}</dd>
+            </div>
+            <div>
+              <dt>Ставка предложения</dt>
+              <dd>
+                {formatRate(app.offer_snapshot.rate_from)}–
+                {formatRate(app.offer_snapshot.rate_to)}%
+              </dd>
+            </div>
+            <div>
+              <dt>Лимиты предложения</dt>
+              <dd>
+                {formatMoney(app.offer_snapshot.amount_from)} –{" "}
+                {formatMoney(app.offer_snapshot.amount_to)}
+                {" · "}
+                {app.offer_snapshot.term_from}–{app.offer_snapshot.term_to}{" "}
+                {app.offer_snapshot.term_unit === "DAY" ? "дн." : "мес."}
+              </dd>
+            </div>
+            {app.offer_snapshot.note ? (
+              <div className="full">
+                <dt>Описание предложения</dt>
+                <dd>{app.offer_snapshot.note}</dd>
+              </div>
+            ) : null}
+          </dl>
+        </div>
+      ) : null}
+
       <dl className="detail-grid">
         <div>
-          <dt>Сумма</dt>
+          <dt>Сумма заявки</dt>
           <dd>{formatMoney(app.amount)}</dd>
         </div>
         <div>
@@ -179,7 +432,12 @@ export function ApplicationDetailPage() {
         ) : null}
         {app.future_monthly ? (
           <div>
-            <dt>Платёж (оценка)</dt>
+            <dt>
+              {app.offer_snapshot?.term_unit === "DAY" ||
+              product?.term_unit === "DAY"
+                ? "Нагрузка за срок займа"
+                : "Платёж (оценка)"}
+            </dt>
             <dd>{formatMoney(app.future_monthly)}</dd>
           </div>
         ) : null}
@@ -187,12 +445,17 @@ export function ApplicationDetailPage() {
 
       {app.decision_reasons && app.decision_reasons.length > 0 ? (
         <div className="reasons-box">
-          <strong>Причины / сигналы</strong>
+          <strong>
+            {app.status === "REJECTED" || app.status === "REJECTED_BY_USER"
+              ? "Причины отказа"
+              : "Причины / сигналы"}
+          </strong>
           <ul>
-            {app.decision_reasons.map((r) => (
-              <li key={r}>
-                <code>{r}</code>
-              </li>
+            {(app.decision_reasons_ru && app.decision_reasons_ru.length > 0
+              ? app.decision_reasons_ru
+              : app.decision_reasons
+            ).map((r, idx) => (
+              <li key={`${app.decision_reasons?.[idx] ?? r}-${idx}`}>{r}</li>
             ))}
           </ul>
         </div>
@@ -399,6 +662,237 @@ export function ApplicationDetailPage() {
               Отклонить
             </button>
           </div>
+        </div>
+      ) : null}
+
+      {app.status === "APPROVED" ? (
+        <div className="clarify-block">
+          <h3>Получение денег</h3>
+          <p>
+            Заявка одобрена на {formatMoney(app.amount)}. Нажмите «Получить
+            деньги», чтобы зачислить сумму на кредитный баланс и открыть
+            договор, либо откажитесь — заявка будет аннулирована.
+          </p>
+          <div className="form-actions">
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={busy}
+              onClick={() => void onDisburse()}
+            >
+              Получить деньги
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              disabled={busy}
+              onClick={() => void onRefuse()}
+            >
+              Отказаться
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {app.status === "DEPOSIT_LOAN" ? (
+        <div className="disburse-block">
+          <h3 className="profile-section-title">Выплата и погашение</h3>
+          {userBalances ? (
+            <dl className="detail-grid">
+              <div>
+                <dt>Кредитный баланс</dt>
+                <dd>{formatMoney(userBalances.balance)}</dd>
+              </div>
+              <div>
+                <dt>Платёжный баланс</dt>
+                <dd>
+                  <button
+                    type="button"
+                    className={`balance-link${
+                      Number(userBalances.payment_balance) < 0
+                        ? " balance-negative"
+                        : ""
+                    }`}
+                    onClick={() => setShowTopUp((v) => !v)}
+                    title="Пополнить платёжный баланс"
+                  >
+                    {formatMoney(userBalances.payment_balance)}
+                  </button>
+                </dd>
+              </div>
+              {contract ? (
+                <div>
+                  <dt>Статус договора</dt>
+                  <dd>{contract.status}</dd>
+                </div>
+              ) : null}
+              {contract?.remaining_principal != null ? (
+                <div>
+                  <dt>Остаток тела</dt>
+                  <dd>{formatMoney(contract.remaining_principal)}</dd>
+                </div>
+              ) : null}
+            </dl>
+          ) : null}
+
+          {showTopUp ? (
+            <div className="topup-panel">
+              <div className="topup-panel-head">
+                <h4>Пополнение платёжного баланса</h4>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setShowTopUp(false)}
+                >
+                  Закрыть
+                </button>
+              </div>
+              <CardTopUpForm onSuccess={onTopUp} busy={busy} />
+            </div>
+          ) : (
+            <p className="muted">
+              Форма пополнения — по клику на платёжный баланс или при нехватке
+              средств для оплаты.
+            </p>
+          )}
+
+          <div className="repay-tabs" role="tablist" aria-label="Погашение">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={repayTab === "schedule"}
+              className={`repay-tab${repayTab === "schedule" ? " is-active" : ""}`}
+              onClick={() => setRepayTab("schedule")}
+            >
+              График
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={repayTab === "early"}
+              className={`repay-tab${repayTab === "early" ? " is-active" : ""}`}
+              onClick={() => setRepayTab("early")}
+            >
+              Частично-досрочное
+            </button>
+          </div>
+
+          {repayTab === "schedule" && schedule.length > 0 ? (
+            <div className="schedule-block">
+              <h4>График платежей</h4>
+              <div className="schedule-table-wrap">
+                <table className="schedule-table">
+                  <thead>
+                    <tr>
+                      <th>#</th>
+                      <th>Срок оплаты</th>
+                      <th>Платёж</th>
+                      <th>Штраф</th>
+                      <th>Пени</th>
+                      <th>К оплате</th>
+                      <th>Статус</th>
+                      <th />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {schedule.map((item) => {
+                      const due = Number(
+                        item.remaining_due ??
+                          Number(item.payment_amount) -
+                            Number(item.paid_amount),
+                      );
+                      const canPay =
+                        item.status !== "PAID" &&
+                        due > 0 &&
+                        contract?.status === "ACTIVE";
+                      const rowOverdue =
+                        Boolean(item.overdue) || item.status === "OVERDUE";
+                      return (
+                        <tr
+                          key={item.id}
+                          className={
+                            rowOverdue ? "schedule-row-overdue" : undefined
+                          }
+                        >
+                          <td>{item.period_number}</td>
+                          <td>{item.due_date ?? "—"}</td>
+                          <td>{formatMoney(item.payment_amount)}</td>
+                          <td>{formatMoney(item.fine_amount ?? "0.00")}</td>
+                          <td>{formatMoney(item.penalty_amount ?? "0.00")}</td>
+                          <td>{formatMoney(due.toFixed(2))}</td>
+                          <td>{item.status}</td>
+                          <td>
+                            {canPay ? (
+                              <button
+                                type="button"
+                                className="btn btn-primary btn-sm"
+                                disabled={busy}
+                                onClick={() => void onPayInstallment(item)}
+                              >
+                                Оплатить {formatMoney(due.toFixed(2))}
+                              </button>
+                            ) : null}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              <p className="muted">
+                Займы (DAY): один платёж в конце срока. Кредиты (MONTH):
+                аннуитетный график. Просрочка: штраф 5% + пени 0.1%/день.
+              </p>
+            </div>
+          ) : null}
+
+          {repayTab === "early" && contract?.status === "ACTIVE" ? (
+            <div className="early-repay-block">
+              <h4>Частично-досрочное погашение</h4>
+              {earlyQuote ? (
+                <dl className="detail-grid">
+                  <div>
+                    <dt>Начисленные % (с последней оплаты)</dt>
+                    <dd>{formatMoney(earlyQuote.unpaid_interest)}</dd>
+                  </div>
+                  <div>
+                    <dt>Остаток тела</dt>
+                    <dd>{formatMoney(earlyQuote.remaining_principal)}</dd>
+                  </div>
+                  <div>
+                    <dt>Максимум к погашению</dt>
+                    <dd>{formatMoney(earlyQuote.max_amount)}</dd>
+                  </div>
+                </dl>
+              ) : (
+                <p className="muted">Загрузка расчёта…</p>
+              )}
+              <form className="stack-form" onSubmit={(e) => void onEarlyRepay(e)}>
+                <label>
+                  Сумма погашения
+                  <input
+                    type="number"
+                    min="0.01"
+                    step="0.01"
+                    value={earlyAmount}
+                    onChange={(e) => setEarlyAmount(e.target.value)}
+                    required
+                  />
+                </label>
+                <p className="muted">
+                  Сначала списываются проценты с даты последней оплаты, затем
+                  тело займа/кредита. График пересчитывается.
+                </p>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={busy || !earlyQuote}
+                >
+                  Погасить с платёжного баланса
+                </button>
+              </form>
+            </div>
+          ) : null}
         </div>
       ) : null}
 

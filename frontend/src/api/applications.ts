@@ -8,6 +8,34 @@ export type ClarificationType =
   | "OBLIGATIONS"
   | "COLLATERAL_EGRN";
 
+export type OfferSnapshot = {
+  offer_id: string;
+  title: string;
+  lender_kind: "bank" | "mfo";
+  lender_id: string;
+  lender_name: string;
+  rate_from: string;
+  rate_to: string;
+  amount_from: string;
+  amount_to: string;
+  term_from: number;
+  term_to: number;
+  term_unit: "MONTH" | "DAY";
+  note?: string | null;
+  badge?: string | null;
+  product_code: string;
+  product_type: string;
+  product_name: string;
+  product_description: string;
+  product_min_amount: string;
+  product_max_amount: string;
+  product_min_term: number;
+  product_max_term: number;
+  product_term_unit: "MONTH" | "DAY";
+  product_min_annual_rate: string;
+  product_max_annual_rate: string;
+};
+
 export type ApplicationCreate = {
   client_id: string;
   product_id: string;
@@ -20,6 +48,7 @@ export type ApplicationCreate = {
   property_amount?: string | null;
   down_payment?: string | null;
   property_kind?: "SECONDARY" | "NEWBUILD" | null;
+  offer_snapshot: OfferSnapshot;
 };
 
 export type StatusEvent = {
@@ -48,6 +77,7 @@ export type ApplicationOut = {
   annual_rate?: string | null;
   future_monthly?: string | null;
   decision_reasons?: string[];
+  decision_reasons_ru?: string[];
   documents_due_at?: string | null;
   documents_provided?: boolean;
   car_condition?: "NEW" | "USED" | "ANY" | null;
@@ -64,6 +94,7 @@ export type ApplicationOut = {
   clarification_monthly_payments?: string | null;
   clarification_obligations_count?: number | null;
   created_at?: string | null;
+  offer_snapshot?: OfferSnapshot | null;
   events?: StatusEvent[];
   clarification_files?: ClarificationFile[];
 };
@@ -99,6 +130,18 @@ export function confirmDocuments(id: string): Promise<ApplicationOut> {
 
 export function declineDocuments(id: string): Promise<ApplicationOut> {
   return apiFetch<ApplicationOut>(`/applications/${id}/documents/decline`, {
+    method: "POST",
+  });
+}
+
+export function disburseApplication(id: string): Promise<ApplicationOut> {
+  return apiFetch<ApplicationOut>(`/applications/${id}/disburse`, {
+    method: "POST",
+  });
+}
+
+export function refuseApplication(id: string): Promise<ApplicationOut> {
+  return apiFetch<ApplicationOut>(`/applications/${id}/refuse`, {
     method: "POST",
   });
 }

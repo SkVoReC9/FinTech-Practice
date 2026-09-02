@@ -14,7 +14,9 @@ class ApplicationStatus(str, Enum):
     CLARIFICATION = "CLARIFICATION"
     PENDING_DOCUMENTS = "PENDING_DOCUMENTS"
     APPROVED = "APPROVED"
+    DEPOSIT_LOAN = "DEPOSIT_LOAN"
     REJECTED = "REJECTED"
+    REJECTED_BY_USER = "REJECTED_BY_USER"
 
 
 class ClarificationType(str, Enum):
@@ -63,6 +65,7 @@ class ApplicationModel(Base):
     clarification_monthly_payments: Mapped[str | None] = mapped_column(String(32), nullable=True)
     clarification_obligations_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    offer_snapshot: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     status_events: Mapped[list["ApplicationStatusEventModel"]] = relationship(
         back_populates="application",

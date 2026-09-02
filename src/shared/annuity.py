@@ -34,16 +34,33 @@ def annuity_payment(
     return money(payment)
 
 
+def day_simple_total(
+    principal: Decimal,
+    annual_rate_percent: Decimal,
+    days: int,
+) -> Decimal:
+    """Full DAY balloon: principal + simple interest for `days`."""
+    principal = to_decimal(principal)
+    interest = money(principal * period_rate(annual_rate_percent, PeriodUnit.DAY) * Decimal(days))
+    return money(principal + interest)
+
+
 def future_monthly_obligation(
     principal: Decimal,
     annual_rate_percent: Decimal,
     periods: int,
     unit: PeriodUnit,
 ) -> Decimal:
-    payment = annuity_payment(principal, annual_rate_percent, periods, unit)
+    """
+    Obligation used for underwriting load (client.current_load).
+
+    MONTH: one annuity installment.
+    DAY: full balloon (simple interest over the term) — one repayment, not N daily.
+    """
     if unit == PeriodUnit.MONTH:
-        return payment
-    return money(payment * Decimal("30"))
+        return annuity_payment(principal, annual_rate_percent, periods, unit)
+
+    return day_simple_total(principal, annual_rate_percent, periods)
 
 
 def build_annuity_schedule(

@@ -14,6 +14,8 @@ class UserModel(Base):
     age: Mapped[int] = mapped_column(nullable=False)
     income: Mapped[str] = mapped_column(String(32), nullable=False)
     obligations: Mapped[str] = mapped_column(String(32), nullable=False)
+    balance: Mapped[str] = mapped_column(String(32), nullable=False, default="0.00")
+    payment_balance: Mapped[str] = mapped_column(String(32), nullable=False, default="0.00")
     client_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("clients.id"), unique=True, nullable=False
     )

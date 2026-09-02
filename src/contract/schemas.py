@@ -15,5 +15,8 @@ class ContractOut(BaseModel):
     term_unit: str
     annual_rate: Decimal
     status: ContractStatus
+    remaining_principal: Decimal = Decimal("0.00")
+    unpaid_interest: Decimal = Decimal("0.00")
+    last_payment_at: str | None = None
 
     model_config = {"from_attributes": True}

@@ -25,3 +25,7 @@ class ContractModel(Base):
     term_unit: Mapped[str] = mapped_column(String(16), nullable=False)
     annual_rate: Mapped[str] = mapped_column(String(32), nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default=ContractStatus.ACTIVE.value)
+    created_at: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    remaining_principal: Mapped[str] = mapped_column(String(32), nullable=False, default="0.00")
+    unpaid_interest: Mapped[str] = mapped_column(String(32), nullable=False, default="0.00")
+    last_payment_at: Mapped[str | None] = mapped_column(String(32), nullable=True)

@@ -42,11 +42,16 @@ def get_logger(name: str | None = None) -> logging.Logger:
     return logging.getLogger(LOGGER_NAME)
 
 
-def setup_logging() -> logging.Logger:
+def setup_logging(*, force: bool = False) -> logging.Logger:
     global _CONFIGURED
     root = logging.getLogger(LOGGER_NAME)
-    if _CONFIGURED:
+    if _CONFIGURED and not force:
         return root
+
+    if force:
+        for handler in list(root.handlers):
+            root.removeHandler(handler)
+            handler.close()
 
     level = _resolve_level(os.getenv("LOG_LEVEL", "INFO"))
     root.setLevel(level)

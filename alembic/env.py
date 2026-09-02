@@ -1,3 +1,4 @@
+import logging
 import os
 from logging.config import fileConfig
 
@@ -15,8 +16,14 @@ from src.user import models as user_models  # noqa: F401
 
 config = context.config
 
+# Alembic's default fileConfig(disable_existing_loggers=True) wipes app handlers.
+# Skip when FinTech logging is already configured (API lifespan → init_db → migrations).
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    fintech = logging.getLogger("fintech")
+    if fintech.handlers:
+        pass
+    else:
+        fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 config.set_main_option("sqlalchemy.url", os.getenv("DATABASE_URL", DATABASE_URL))
 target_metadata = Base.metadata

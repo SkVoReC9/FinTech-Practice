@@ -23,6 +23,7 @@ from src.application.schemas import (
     ApplicationOut,
     ClarificationFileOut,
     ObligationsClarificationIn,
+    OfferSnapshotOut,
     StatusEventOut,
 )
 from src.client.service import ClientService
@@ -33,9 +34,15 @@ from src.shared.annuity import PeriodUnit, future_monthly_obligation
 from src.shared.decimal_utils import money, rate, to_decimal
 from src.shared.errors import ConflictError, ValidationAppError
 from src.shared.logging_setup import get_logger
-from src.underwriting.rules import CLARIFICATION_MESSAGES, Verdict
+from src.underwriting.rules import (
+    CLARIFICATION_MESSAGES,
+    DecisionReason,
+    Verdict,
+    decision_reason_ru,
+)
 from src.underwriting.service import UnderwritingService
 from src.user.repo import UserRepo
+from src.user.service import UserService
 
 logger = get_logger("application")
 
@@ -75,6 +82,7 @@ class ApplicationService:
         underwriting_service: UnderwritingService,
         contract_service: ContractService,
         user_repo: UserRepo | None = None,
+        user_service: UserService | None = None,
     ):
         self.db = db
         self.repo = repo
@@ -83,6 +91,7 @@ class ApplicationService:
         self.underwriting_service = underwriting_service
         self.contract_service = contract_service
         self.user_repo = user_repo or UserRepo(db)
+        self.user_service = user_service
 
     def create(self, payload: ApplicationCreate) -> ApplicationOut:
         self.client_service.get_entity(payload.client_id)
@@ -154,6 +163,7 @@ class ApplicationService:
             property_kind = payload.property_kind.value
 
         self.product_service.validate_amount_and_term(product, amount, payload.term)
+        self._validate_offer_snapshot(payload.offer_snapshot, amount, payload.term)
 
         created_at = now_iso()
         application = ApplicationModel(
@@ -173,6 +183,7 @@ class ApplicationService:
             property_kind=property_kind,
             clarification_satisfied=False,
             created_at=created_at,
+            offer_snapshot=payload.offer_snapshot.model_dump_json(),
         )
         saved = self.repo.save(application)
         self._transition(saved, None, ApplicationStatus.DRAFT.value, note="created")
@@ -277,7 +288,9 @@ class ApplicationService:
             ApplicationStatus.CLARIFICATION.value,
             ApplicationStatus.PENDING_DOCUMENTS.value,
             ApplicationStatus.APPROVED.value,
+            ApplicationStatus.DEPOSIT_LOAN.value,
             ApplicationStatus.REJECTED.value,
+            ApplicationStatus.REJECTED_BY_USER.value,
             ApplicationStatus.DRAFT.value,
         }
         for _ in range(max_steps):
@@ -396,7 +409,6 @@ class ApplicationService:
                 code="invalid_application_status",
             )
 
-        product = self.product_service.get_entity(application.product_id)
         application.documents_provided = True
         self._transition(
             application,
@@ -406,9 +418,60 @@ class ApplicationService:
         )
         application.stage_due_at = None
         self.repo.save(application)
-        self.contract_service.create_from_application(application, product)
         logger.info(
             "documents_confirmed application_id=%s status=APPROVED",
+            application_id,
+        )
+        return self._to_out(self.repo.get_by_id(application_id))
+
+    def disburse(self, application_id: str) -> ApplicationOut:
+        """User accepts funds: APPROVED → DEPOSIT_LOAN, contract + loan balance."""
+        application = self.repo.get_by_id(application_id)
+        if application.status != ApplicationStatus.APPROVED.value:
+            raise ConflictError(
+                f"Application status must be APPROVED, got {application.status}",
+                code="invalid_application_status",
+            )
+        product = self.product_service.get_entity(application.product_id)
+        self._transition(
+            application,
+            ApplicationStatus.APPROVED.value,
+            ApplicationStatus.DEPOSIT_LOAN.value,
+            note="user_disburse",
+        )
+        application.stage_due_at = None
+        self.repo.save(application)
+        self.contract_service.create_from_application(application, product)
+        self._apply_approved_obligation(application)
+        self._credit_loan_balance(application)
+        logger.info(
+            "application_disbursed application_id=%s status=DEPOSIT_LOAN amount=%s",
+            application_id,
+            application.amount,
+        )
+        return self._to_out(self.repo.get_by_id(application_id))
+
+    def refuse_by_user(self, application_id: str) -> ApplicationOut:
+        application = self.repo.get_by_id(application_id)
+        if application.status != ApplicationStatus.APPROVED.value:
+            raise ConflictError(
+                f"Application status must be APPROVED, got {application.status}",
+                code="invalid_application_status",
+            )
+        reasons = self._load_reasons(application)
+        if DecisionReason.REJECTED_BY_USER.value not in reasons:
+            reasons.append(DecisionReason.REJECTED_BY_USER.value)
+        application.decision_reasons = json.dumps(reasons, ensure_ascii=False)
+        self._transition(
+            application,
+            ApplicationStatus.APPROVED.value,
+            ApplicationStatus.REJECTED_BY_USER.value,
+            note="user_refuse",
+        )
+        application.stage_due_at = None
+        self.repo.save(application)
+        logger.info(
+            "application_refused_by_user application_id=%s status=REJECTED_BY_USER",
             application_id,
         )
         return self._to_out(self.repo.get_by_id(application_id))
@@ -422,8 +485,8 @@ class ApplicationService:
             )
 
         reasons = self._load_reasons(application)
-        if "documents_declined" not in reasons:
-            reasons.append("documents_declined")
+        if DecisionReason.DOCUMENTS_DECLINED.value not in reasons:
+            reasons.append(DecisionReason.DOCUMENTS_DECLINED.value)
         application.decision_reasons = json.dumps(reasons, ensure_ascii=False)
         self._transition(
             application,
@@ -550,7 +613,6 @@ class ApplicationService:
             note="scoring_pass",
         )
         self.repo.save(application)
-        self.contract_service.create_from_application(application, product)
         logger.info("scoring_approved application_id=%s", application.id)
 
     def _require_clarification(
@@ -648,8 +710,8 @@ class ApplicationService:
             return application
 
         reasons = self._load_reasons(application)
-        if "documents_ttl_expired" not in reasons:
-            reasons.append("documents_ttl_expired")
+        if DecisionReason.DOCUMENTS_TTL_EXPIRED.value not in reasons:
+            reasons.append(DecisionReason.DOCUMENTS_TTL_EXPIRED.value)
         application.decision_reasons = json.dumps(reasons, ensure_ascii=False)
         self._transition(
             application,
@@ -670,6 +732,61 @@ class ApplicationService:
         if not application.decision_reasons:
             return []
         return list(json.loads(application.decision_reasons))
+
+    @staticmethod
+    def _validate_offer_snapshot(snapshot, amount: Decimal, term: int) -> None:
+        if money(snapshot.amount_from) > amount or amount > money(snapshot.amount_to):
+            raise ValidationAppError(
+                "Application amount is outside selected offer limits",
+                code="amount_outside_offer",
+            )
+        if term < snapshot.term_from or term > snapshot.term_to:
+            raise ValidationAppError(
+                "Application term is outside selected offer limits",
+                code="term_outside_offer",
+            )
+        if money(snapshot.rate_from) > money(snapshot.rate_to):
+            raise ValidationAppError(
+                "offer rate_from must be <= rate_to",
+                code="invalid_offer_rates",
+            )
+        if money(snapshot.amount_from) > money(snapshot.amount_to):
+            raise ValidationAppError(
+                "offer amount_from must be <= amount_to",
+                code="invalid_offer_amounts",
+            )
+        if snapshot.term_from > snapshot.term_to:
+            raise ValidationAppError(
+                "offer term_from must be <= term_to",
+                code="invalid_offer_terms",
+            )
+
+    def _apply_approved_obligation(self, application: ApplicationModel) -> None:
+        if not application.future_monthly:
+            return
+        self.client_service.add_current_load(
+            application.client_id,
+            to_decimal(application.future_monthly),
+        )
+
+    def _credit_loan_balance(self, application: ApplicationModel) -> None:
+        user = self.user_repo.find_by_client_id(application.client_id)
+        if user is None:
+            logger.warning(
+                "disburse_no_user application_id=%s client_id=%s",
+                application.id,
+                application.client_id,
+            )
+            return
+        if self.user_service is None:
+            from src.client.repo import ClientRepo
+            from src.client.service import ClientService
+
+            self.user_service = UserService(
+                self.user_repo,
+                ClientService(ClientRepo(self.db)),
+            )
+        self.user_service.credit_loan_balance(user.id, to_decimal(application.amount))
 
     @staticmethod
     def _random_rate(min_rate: Decimal, max_rate: Decimal) -> Decimal:
@@ -702,6 +819,9 @@ class ApplicationService:
             )
             for f in (application.clarification_files or [])
         ]
+        offer_snapshot = None
+        if application.offer_snapshot:
+            offer_snapshot = OfferSnapshotOut.model_validate_json(application.offer_snapshot)
         return ApplicationOut(
             id=application.id,
             client_id=application.client_id,
@@ -714,6 +834,7 @@ class ApplicationService:
                 to_decimal(application.future_monthly) if application.future_monthly else None
             ),
             decision_reasons=reasons,
+            decision_reasons_ru=[decision_reason_ru(r) for r in reasons],
             documents_due_at=application.documents_due_at,
             documents_provided=bool(application.documents_provided),
             car_condition=(
@@ -746,6 +867,7 @@ class ApplicationService:
             ),
             clarification_obligations_count=application.clarification_obligations_count,
             created_at=application.created_at,
+            offer_snapshot=offer_snapshot,
             events=events,
             clarification_files=files,
         )

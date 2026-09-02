@@ -28,3 +28,15 @@ class UserRepo:
         if row is None:
             raise NotFoundError(f"User with email {email} not found", code="user_not_found")
         return row
+
+    def find_by_client_id(self, client_id: str) -> UserModel | None:
+        return self.db.query(UserModel).filter(UserModel.client_id == client_id).first()
+
+    def get_by_client_id(self, client_id: str) -> UserModel:
+        row = self.find_by_client_id(client_id)
+        if row is None:
+            raise NotFoundError(
+                f"User for client {client_id} not found",
+                code="user_not_found",
+            )
+        return row

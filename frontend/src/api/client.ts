@@ -49,9 +49,24 @@ export async function apiFetch<T>(
     let message = `HTTP ${response.status}`;
     let code = "request_failed";
     try {
-      const body = (await response.json()) as ApiErrorBody;
+      const body = (await response.json()) as ApiErrorBody & {
+        detail?: Array<{ loc?: unknown[]; msg?: string; type?: string }> | string;
+      };
       if (body.error?.message) message = body.error.message;
       if (body.error?.code) code = body.error.code;
+      if (response.status === 422 && body.detail) {
+        code = "validation_error";
+        if (typeof body.detail === "string") {
+          message = body.detail;
+        } else if (Array.isArray(body.detail)) {
+          message = body.detail
+            .map((d) => {
+              const loc = Array.isArray(d.loc) ? d.loc.slice(1).join(".") : "";
+              return loc ? `${loc}: ${d.msg ?? d.type}` : (d.msg ?? d.type ?? "invalid");
+            })
+            .join("; ");
+        }
+      }
     } catch {
       /* ignore parse errors */
     }

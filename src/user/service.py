@@ -5,10 +5,12 @@ import string
 import uuid
 from datetime import UTC, datetime
 
+from decimal import Decimal
+
 from src.client.schemas import ClientCreate
 from src.client.service import ClientService
 from src.shared.decimal_utils import money, to_decimal
-from src.shared.errors import AppError, ConflictError
+from src.shared.errors import AppError, ConflictError, ValidationAppError
 from src.shared.logging_setup import get_logger
 from src.user.models import UserModel
 from src.user.repo import UserRepo
@@ -61,6 +63,8 @@ class UserService:
             age=payload.age,
             income=str(money(payload.income)),
             obligations=str(money(payload.obligations)),
+            balance="0.00",
+            payment_balance="0.00",
             client_id=client.id,
             created_at=datetime.now(UTC).isoformat(),
         )
@@ -98,6 +102,63 @@ class UserService:
     def get(self, user_id: str) -> UserOut:
         return self._to_out(self.repo.get_by_id(user_id))
 
+    def get_entity(self, user_id: str) -> UserModel:
+        return self.repo.get_by_id(user_id)
+
+    def top_up_payment_balance(self, user_id: str, amount: Decimal) -> UserOut:
+        user = self.repo.get_by_id(user_id)
+        addition = money(amount)
+        if addition <= Decimal("0"):
+            raise ValidationAppError("amount must be positive", code="invalid_amount")
+        user.payment_balance = str(money(to_decimal(user.payment_balance) + addition))
+        saved = self.repo.save(user)
+        logger.info(
+            "payment_balance_top_up user_id=%s addition=%s payment_balance=%s",
+            saved.id,
+            addition,
+            saved.payment_balance,
+        )
+        return self._to_out(saved)
+
+    def credit_loan_balance(self, user_id: str, amount: Decimal) -> UserOut:
+        user = self.repo.get_by_id(user_id)
+        addition = money(amount)
+        user.balance = str(money(to_decimal(user.balance) + addition))
+        saved = self.repo.save(user)
+        logger.info(
+            "loan_balance_credited user_id=%s addition=%s balance=%s",
+            saved.id,
+            addition,
+            saved.balance,
+        )
+        return self._to_out(saved)
+
+    def debit_payment_balance(
+        self,
+        user_id: str,
+        amount: Decimal,
+        *,
+        allow_negative: bool = False,
+    ) -> UserOut:
+        user = self.repo.get_by_id(user_id)
+        due = money(amount)
+        available = to_decimal(user.payment_balance)
+        if not allow_negative and available < due:
+            raise ConflictError(
+                "Insufficient payment balance",
+                code="insufficient_payment_balance",
+            )
+        user.payment_balance = str(money(available - due))
+        saved = self.repo.save(user)
+        logger.info(
+            "payment_balance_debited user_id=%s amount=%s payment_balance=%s allow_negative=%s",
+            saved.id,
+            due,
+            saved.payment_balance,
+            allow_negative,
+        )
+        return self._to_out(saved)
+
     @staticmethod
     def _generate_secret_code() -> str:
         return "".join(secrets.choice(_SECRET_ALPHABET) for _ in range(_SECRET_LENGTH))
@@ -127,5 +188,7 @@ class UserService:
             age=user.age,
             income=to_decimal(user.income),
             obligations=to_decimal(user.obligations),
+            balance=to_decimal(getattr(user, "balance", None) or "0.00"),
+            payment_balance=to_decimal(getattr(user, "payment_balance", None) or "0.00"),
             client_id=user.client_id,
         )

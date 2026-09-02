@@ -11,9 +11,9 @@ def build_annuity_schedule(
     unit: PeriodUnit,
 ) -> list[dict]:
     """
-    Build annuity schedule.
-    Interest/principal ROUND_HALF_UP to 2 dp.
-    Residual kopecks adjusted on the last payment.
+    MONTH: classic multi-period annuity.
+    DAY: one balloon payment — simple interest over the term
+    (principal + principal × (annual/365) × days).
     """
     from src.shared.annuity import annuity_payment
 
@@ -21,6 +21,21 @@ def build_annuity_schedule(
         raise ValueError("periods must be positive")
 
     principal = to_decimal(principal)
+
+    if unit == PeriodUnit.DAY:
+        r = period_rate(annual_rate_percent, unit)
+        interest = money(principal * r * Decimal(periods))
+        total = money(principal + interest)
+        return [
+            {
+                "period_number": 1,
+                "payment_amount": total,
+                "principal_amount": money(principal),
+                "interest_amount": interest,
+                "remaining_balance": Decimal("0.00"),
+            }
+        ]
+
     payment = annuity_payment(principal, annual_rate_percent, periods, unit)
     r = period_rate(annual_rate_percent, unit)
     balance = principal

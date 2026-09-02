@@ -3,6 +3,7 @@ import os
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
@@ -42,6 +43,8 @@ async def lifespan(_app: FastAPI):
     setup_logging()
     if os.getenv("TESTING") != "1":
         init_db()
+        # Alembic may touch logging; restore app handlers after migrations.
+        setup_logging(force=True)
         db = SessionLocal()
         try:
             seed_products(db)
@@ -50,16 +53,21 @@ async def lifespan(_app: FastAPI):
 
     stop = asyncio.Event()
     task: asyncio.Task | None = None
+    overdue_task: asyncio.Task | None = None
     if os.getenv("TESTING") != "1":
         from src.application.conveyor import conveyor_loop
+        from src.schedule.overdue import overdue_loop
 
         task = asyncio.create_task(conveyor_loop(stop))
+        overdue_task = asyncio.create_task(overdue_loop(stop))
 
     yield
 
     stop.set()
     if task is not None:
         await task
+    if overdue_task is not None:
+        await overdue_task
 
 
 app = FastAPI(title="FinTech QA Practice", version="0.1.0", lifespan=lifespan)
@@ -82,6 +90,18 @@ app.include_router(contract_router)
 app.include_router(schedule_router)
 app.include_router(payment_router)
 app.include_router(client_logs_router)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(
+    request: Request, exc: RequestValidationError
+) -> JSONResponse:
+    logger.warning(
+        "validation_error path=%s errors=%s",
+        request.url.path,
+        exc.errors(),
+    )
+    return JSONResponse(status_code=422, content={"detail": exc.errors()})
 
 
 @app.exception_handler(AppError)

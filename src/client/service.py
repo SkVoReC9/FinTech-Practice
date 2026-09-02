@@ -1,4 +1,5 @@
 import uuid
+from decimal import Decimal
 
 from src.client.models import ClientModel
 from src.client.repo import ClientRepo
@@ -36,6 +37,23 @@ class ClientService:
 
     def get_entity(self, client_id: str) -> ClientModel:
         return self.repo.get_by_id(client_id)
+
+    def add_current_load(self, client_id: str, monthly_payment: Decimal) -> ClientOut:
+        """Увеличить текущую долговую нагрузку на платёж по одобренному обязательству."""
+        client = self.repo.get_by_id(client_id)
+        addition = money(monthly_payment)
+        if addition <= Decimal("0"):
+            return self._to_out(client)
+        new_load = money(to_decimal(client.current_load) + addition)
+        client.current_load = str(new_load)
+        saved = self.repo.save(client)
+        logger.info(
+            "client_load_increased client_id=%s addition=%s current_load=%s",
+            saved.id,
+            addition,
+            saved.current_load,
+        )
+        return self._to_out(saved)
 
     @staticmethod
     def _to_out(client: ClientModel) -> ClientOut:

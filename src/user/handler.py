@@ -9,6 +9,7 @@ from src.client.service import ClientService
 from src.shared.db import get_db
 from src.user.repo import UserRepo
 from src.user.schemas import (
+    BalanceTopUpIn,
     UserLogin,
     UserLoginOut,
     UserOut,
@@ -64,3 +65,12 @@ def get_user(
     service: UserService = Depends(get_user_service),
 ) -> UserOut:
     return service.get(user_id)
+
+
+@router.post("/{user_id}/payment-balance/top-up", response_model=UserOut)
+def top_up_payment_balance(
+    user_id: str,
+    payload: BalanceTopUpIn,
+    service: UserService = Depends(get_user_service),
+) -> UserOut:
+    return service.top_up_payment_balance(user_id, payload.amount)

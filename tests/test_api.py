@@ -24,6 +24,50 @@ def _products(client: TestClient) -> dict[str, dict]:
     return {p["code"]: p for p in response.json()}
 
 
+def _offer_snapshot(product: dict, **overrides) -> dict:
+    snap = {
+        "offer_id": f"test-{product['code']}-1",
+        "title": f"Test offer {product['code']}",
+        "lender_kind": "mfo" if product["product_type"] == "LOAN" else "bank",
+        "lender_id": "zaimer" if product["product_type"] == "LOAN" else "sber",
+        "lender_name": "Test Lender",
+        "rate_from": product["min_annual_rate"],
+        "rate_to": product["max_annual_rate"],
+        "amount_from": product["min_amount"],
+        "amount_to": product["max_amount"],
+        "term_from": product["min_term"],
+        "term_to": product["max_term"],
+        "term_unit": product["term_unit"],
+        "note": "test note",
+        "badge": None,
+        "product_code": product["code"],
+        "product_type": product["product_type"],
+        "product_name": product["name"],
+        "product_description": f"{product['min_amount']} – {product['max_amount']}",
+        "product_min_amount": product["min_amount"],
+        "product_max_amount": product["max_amount"],
+        "product_min_term": product["min_term"],
+        "product_max_term": product["max_term"],
+        "product_term_unit": product["term_unit"],
+        "product_min_annual_rate": product["min_annual_rate"],
+        "product_max_annual_rate": product["max_annual_rate"],
+    }
+    snap.update(overrides)
+    return snap
+
+
+def _app_payload(product: dict, client_id: str, **overrides) -> dict:
+    payload = {
+        "client_id": client_id,
+        "product_id": product["id"],
+        "amount": product["min_amount"],
+        "term": product["min_term"],
+        "offer_snapshot": _offer_snapshot(product),
+    }
+    payload.update(overrides)
+    return payload
+
+
 def _register_user(client: TestClient, **overrides) -> dict:
     payload = {
         "email": "user@example.com",
@@ -47,6 +91,13 @@ def _submit_and_drain(client: TestClient, application_id: str) -> dict:
     return drained.json()
 
 
+def _disburse(client: TestClient, application_id: str) -> dict:
+    resp = client.post(f"/applications/{application_id}/disburse")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "DEPOSIT_LOAN"
+    return resp.json()
+
+
 def test_health(client: TestClient) -> None:
     response = client.get("/health")
     assert response.status_code == 200
@@ -62,6 +113,8 @@ def test_user_register_login_recover(client: TestClient) -> None:
     assert user["age"] == 35
     assert user["income"] == "100000.00"
     assert user["obligations"] == "10000.00"
+    assert user["balance"] == "0.00"
+    assert user["payment_balance"] == "0.00"
     assert user["client_id"] == registered["client_id"]
     assert len(secret_code) == 8
     assert all(ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" for ch in secret_code)
@@ -159,15 +212,15 @@ def test_autocredit_create_persists_car_fields(client: TestClient) -> None:
 
     app_resp = client.post(
         "/applications",
-        json={
-            "client_id": person["id"],
-            "product_id": autocredit["id"],
-            "amount": "500000.00",
-            "term": 36,
-            "car_condition": "USED",
-            "insurance_osago": True,
-            "insurance_kasko": False,
-        },
+        json=_app_payload(
+            autocredit,
+            person["id"],
+            amount="500000.00",
+            term=36,
+            car_condition="USED",
+            insurance_osago=True,
+            insurance_kasko=False,
+        ),
     )
     assert app_resp.status_code == 201, app_resp.text
     body = app_resp.json()
@@ -177,20 +230,20 @@ def test_autocredit_create_persists_car_fields(client: TestClient) -> None:
     assert body["amount"] == "500000.00"
     assert body["grace_period"] is None
     assert body["property_amount"] is None
+    assert body["offer_snapshot"]["offer_id"] == "test-AUTOCREDIT-1"
+    assert body["offer_snapshot"]["title"] == "Test offer AUTOCREDIT"
 
 
-def _ipoteka_create_payload(person_id: str, product_id: str, **overrides) -> dict:
-    payload = {
-        "client_id": person_id,
-        "product_id": product_id,
+def _ipoteka_create_payload(product: dict, person_id: str, **overrides) -> dict:
+    base = {
         "amount": "1000000.00",
         "term": 120,
         "property_amount": "1500000.00",
         "down_payment": "500000.00",
         "property_kind": "SECONDARY",
     }
-    payload.update(overrides)
-    return payload
+    base.update(overrides)
+    return _app_payload(product, person_id, **base)
 
 
 def test_ipoteka_create_computes_amount_from_property(client: TestClient) -> None:
@@ -200,8 +253,8 @@ def test_ipoteka_create_computes_amount_from_property(client: TestClient) -> Non
     app_resp = client.post(
         "/applications",
         json=_ipoteka_create_payload(
+            ipoteka,
             person["id"],
-            ipoteka["id"],
             amount="1.00",
             property_amount="2000000.00",
             down_payment="750000.00",
@@ -223,12 +276,7 @@ def test_credit_approve_creates_contract_and_schedule(client: TestClient) -> Non
 
     app_resp = client.post(
         "/applications",
-        json={
-            "client_id": person["id"],
-            "product_id": credit["id"],
-            "amount": "100000.00",
-            "term": 12,
-        },
+        json=_app_payload(credit, person["id"], amount="100000.00", term=12),
     )
     assert app_resp.status_code == 201, app_resp.text
     application_id = app_resp.json()["id"]
@@ -238,7 +286,9 @@ def test_credit_approve_creates_contract_and_schedule(client: TestClient) -> Non
     assert body["annual_rate"] is not None
     rate = Decimal(body["annual_rate"])
     assert Decimal("20") <= rate <= Decimal("28")
+    assert client.get(f"/applications/{application_id}/contract").status_code == 404
 
+    _disburse(client, application_id)
     contract = client.get(f"/applications/{application_id}/contract")
     assert contract.status_code == 200, contract.text
     contract_id = contract.json()["id"]
@@ -256,12 +306,7 @@ def test_loan_reject_low_income(client: TestClient) -> None:
 
     app_resp = client.post(
         "/applications",
-        json={
-            "client_id": person["id"],
-            "product_id": loan["id"],
-            "amount": "5000.00",
-            "term": 14,
-        },
+        json=_app_payload(loan, person["id"], amount="5000.00", term=14),
     )
     assert app_resp.status_code == 201
     body = _submit_and_drain(client, app_resp.json()["id"])
@@ -274,12 +319,7 @@ def test_reject_age(client: TestClient) -> None:
     credit = _products(client)["CONSUMER_CREDIT"]
     app_resp = client.post(
         "/applications",
-        json={
-            "client_id": person["id"],
-            "product_id": credit["id"],
-            "amount": "50000.00",
-            "term": 12,
-        },
+        json=_app_payload(credit, person["id"], amount="50000.00", term=12),
     )
     body = _submit_and_drain(client, app_resp.json()["id"])
     assert body["status"] == "REJECTED"
@@ -295,17 +335,14 @@ def test_payment_flow_closes_short_loan(client: TestClient) -> None:
     loan = _products(client)["MICRO_LOAN"]
     app_resp = client.post(
         "/applications",
-        json={
-            "client_id": person["id"],
-            "product_id": loan["id"],
-            "amount": "2000.00",
-            "term": 7,
-        },
+        json=_app_payload(loan, person["id"], amount="2000.00", term=7),
     )
     body = _submit_and_drain(client, app_resp.json()["id"])
     assert body["status"] == "APPROVED", body
+    application_id = app_resp.json()["id"]
+    _disburse(client, application_id)
 
-    contract_id = client.get(f"/applications/{app_resp.json()['id']}/contract").json()["id"]
+    contract_id = client.get(f"/applications/{application_id}/contract").json()["id"]
     schedule = client.get(f"/contracts/{contract_id}/schedule").json()
 
     for item in schedule:
@@ -326,7 +363,7 @@ def test_ipoteka_pending_documents_then_confirm(client: TestClient) -> None:
 
     app_resp = client.post(
         "/applications",
-        json=_ipoteka_create_payload(person["id"], ipoteka["id"]),
+        json=_ipoteka_create_payload(ipoteka, person["id"]),
     )
     assert app_resp.status_code == 201, app_resp.text
     application_id = app_resp.json()["id"]
@@ -341,6 +378,8 @@ def test_ipoteka_pending_documents_then_confirm(client: TestClient) -> None:
     assert confirm.status_code == 200, confirm.text
     assert confirm.json()["status"] == "APPROVED"
     assert confirm.json()["documents_provided"] is True
+    assert client.get(f"/applications/{application_id}/contract").status_code == 404
+    _disburse(client, application_id)
     assert client.get(f"/applications/{application_id}/contract").status_code == 200
 
 
@@ -349,7 +388,7 @@ def test_ipoteka_decline_documents(client: TestClient) -> None:
     ipoteka = _products(client)["IPOTEKA"]
     app_resp = client.post(
         "/applications",
-        json=_ipoteka_create_payload(person["id"], ipoteka["id"]),
+        json=_ipoteka_create_payload(ipoteka, person["id"]),
     )
     application_id = app_resp.json()["id"]
     assert _submit_and_drain(client, application_id)["status"] == "PENDING_DOCUMENTS"
@@ -367,7 +406,7 @@ def test_ipoteka_reject_low_income(client: TestClient) -> None:
     ipoteka = _products(client)["IPOTEKA"]
     app_resp = client.post(
         "/applications",
-        json=_ipoteka_create_payload(person["id"], ipoteka["id"]),
+        json=_ipoteka_create_payload(ipoteka, person["id"]),
     )
     body = _submit_and_drain(client, app_resp.json()["id"])
     assert body["status"] == "REJECTED"
@@ -381,7 +420,7 @@ def test_ipoteka_documents_ttl_expired(client: TestClient, db_session) -> None:
     ipoteka = _products(client)["IPOTEKA"]
     app_resp = client.post(
         "/applications",
-        json=_ipoteka_create_payload(person["id"], ipoteka["id"]),
+        json=_ipoteka_create_payload(ipoteka, person["id"]),
     )
     application_id = app_resp.json()["id"]
     assert _submit_and_drain(client, application_id)["status"] == "PENDING_DOCUMENTS"
@@ -403,12 +442,7 @@ def test_conveyor_stages_and_age_edge_work_proof(client: TestClient) -> None:
     credit = _products(client)["CONSUMER_CREDIT"]
     app_resp = client.post(
         "/applications",
-        json={
-            "client_id": person["id"],
-            "product_id": credit["id"],
-            "amount": "50000.00",
-            "term": 12,
-        },
+        json=_app_payload(credit, person["id"], amount="50000.00", term=12),
     )
     application_id = app_resp.json()["id"]
     submit = client.post(f"/applications/{application_id}/submit")
@@ -443,12 +477,7 @@ def test_loan_income_edge_ndfl(client: TestClient) -> None:
     loan = _products(client)["MICRO_LOAN"]
     app_resp = client.post(
         "/applications",
-        json={
-            "client_id": person["id"],
-            "product_id": loan["id"],
-            "amount": "5000.00",
-            "term": 14,
-        },
+        json=_app_payload(loan, person["id"], amount="5000.00", term=14),
     )
     body = _submit_and_drain(client, app_resp.json()["id"])
     assert body["status"] == "CLARIFICATION"
@@ -477,12 +506,7 @@ def test_obligations_edge_form(client: TestClient) -> None:
     credit = _products(client)["CONSUMER_CREDIT"]
     app_resp = client.post(
         "/applications",
-        json={
-            "client_id": person["id"],
-            "product_id": credit["id"],
-            "amount": "10000.00",
-            "term": 12,
-        },
+        json=_app_payload(credit, person["id"], amount="10000.00", term=12),
     )
     body = _submit_and_drain(client, app_resp.json()["id"])
     assert body["status"] == "CLARIFICATION"
@@ -498,24 +522,205 @@ def test_obligations_edge_form(client: TestClient) -> None:
     assert final.json()["status"] == "APPROVED"
 
 
+
+def test_approve_increases_client_current_load(client: TestClient) -> None:
+    person = _create_client(client, income="100000.00", current_load="10000.00")
+    credit = _products(client)["CONSUMER_CREDIT"]
+    app_resp = client.post(
+        "/applications",
+        json=_app_payload(credit, person["id"], amount="100000.00", term=12),
+    )
+    assert app_resp.status_code == 201
+    body = _submit_and_drain(client, app_resp.json()["id"])
+    assert body["status"] == "APPROVED"
+    assert body["future_monthly"] is not None
+
+    before = client.get(f"/clients/{person['id']}")
+    assert before.status_code == 200
+    assert Decimal(before.json()["current_load"]) == Decimal("10000.00")
+
+    _disburse(client, app_resp.json()["id"])
+    client_resp = client.get(f"/clients/{person['id']}")
+    assert client_resp.status_code == 200
+    expected = Decimal("10000.00") + Decimal(body["future_monthly"])
+    assert Decimal(client_resp.json()["current_load"]) == expected
+
+
+def test_disburse_credits_user_balance_and_refuse(client: TestClient) -> None:
+    registered = _register_user(client, email="disburse@example.com")
+    user = registered["user"]
+    credit = _products(client)["CONSUMER_CREDIT"]
+    app_resp = client.post(
+        "/applications",
+        json=_app_payload(credit, registered["client_id"], amount="50000.00", term=12),
+    )
+    application_id = app_resp.json()["id"]
+    assert _submit_and_drain(client, application_id)["status"] == "APPROVED"
+
+    top_up = client.post(
+        f"/users/{user['id']}/payment-balance/top-up",
+        json={"amount": "1000.00"},
+    )
+    assert top_up.status_code == 200
+    assert top_up.json()["payment_balance"] == "1000.00"
+
+    disbursed = _disburse(client, application_id)
+    assert disbursed["status"] == "DEPOSIT_LOAN"
+    got = client.get(f"/users/{user['id']}")
+    assert got.json()["balance"] == "50000.00"
+    assert got.json()["payment_balance"] == "1000.00"
+
+    registered2 = _register_user(client, email="refuse@example.com")
+    app2 = client.post(
+        "/applications",
+        json=_app_payload(credit, registered2["client_id"], amount="40000.00", term=12),
+    )
+    refuse_id = app2.json()["id"]
+    assert _submit_and_drain(client, refuse_id)["status"] == "APPROVED"
+    refused = client.post(f"/applications/{refuse_id}/refuse")
+    assert refused.status_code == 200
+    assert refused.json()["status"] == "REJECTED_BY_USER"
+    assert client.get(f"/applications/{refuse_id}/contract").status_code == 404
+    assert client.get(f"/users/{registered2['user']['id']}").json()["balance"] == "0.00"
+
+
 def test_list_user_applications(client: TestClient) -> None:
     registered = _register_user(client, email="apps@example.com")
     user = registered["user"]
     credit = _products(client)["CONSUMER_CREDIT"]
     app_resp = client.post(
         "/applications",
-        json={
-            "client_id": registered["client_id"],
-            "product_id": credit["id"],
-            "amount": "50000.00",
-            "term": 12,
-        },
+        json=_app_payload(credit, registered["client_id"], amount="50000.00", term=12),
     )
     assert app_resp.status_code == 201
     listed = client.get(f"/users/{user['id']}/applications")
     assert listed.status_code == 200
     assert len(listed.json()) == 1
     assert listed.json()[0]["id"] == app_resp.json()["id"]
+
+
+def test_micro_loan_future_monthly_is_total_repayment_not_x30(client: TestClient) -> None:
+    """DAY loans: one balloon with simple interest; load = that total (not ×30)."""
+    person = _create_client(client, income="100000.00", current_load="0.00")
+    loan = _products(client)["MICRO_LOAN"]
+    app_resp = client.post(
+        "/applications",
+        json=_app_payload(loan, person["id"], amount="20000.00", term=7),
+    )
+    assert app_resp.status_code == 201, app_resp.text
+    body = _submit_and_drain(client, app_resp.json()["id"])
+    assert body["status"] == "APPROVED", body
+    future = Decimal(body["future_monthly"])
+    # 20k + simple interest 7 days @ rate — not ~89k
+    assert future < Decimal("30000.00"), future
+    assert future > Decimal("20000.00"), future
+
+    _disburse(client, app_resp.json()["id"])
+    contract_id = client.get(f"/applications/{app_resp.json()['id']}/contract").json()["id"]
+    schedule = client.get(f"/contracts/{contract_id}/schedule").json()
+    assert len(schedule) == 1, schedule
+    total = Decimal(schedule[0]["payment_amount"])
+    assert abs(future - total) <= Decimal("0.05")
+
+
+def test_day_loan_early_repayment_interest_then_principal(client: TestClient) -> None:
+    registered = _register_user(
+        client,
+        email="early@example.com",
+        income="100000.00",
+        obligations="0.00",
+    )
+    user = registered["user"]
+    loan = _products(client)["MICRO_LOAN"]
+    app_resp = client.post(
+        "/applications",
+        json=_app_payload(loan, registered["client_id"], amount="20000.00", term=7),
+    )
+    application_id = app_resp.json()["id"]
+    assert _submit_and_drain(client, application_id)["status"] == "APPROVED"
+    _disburse(client, application_id)
+    contract_id = client.get(f"/applications/{application_id}/contract").json()["id"]
+    schedule = client.get(f"/contracts/{contract_id}/schedule").json()
+    assert len(schedule) == 1
+
+    from datetime import date, timedelta
+
+    as_of = date.today() + timedelta(days=3)
+    quote = client.get(
+        f"/contracts/{contract_id}/early-repayment/quote",
+        params={"as_of": as_of.isoformat()},
+    )
+    assert quote.status_code == 200, quote.text
+    q = quote.json()
+    assert Decimal(q["unpaid_interest"]) > 0
+    assert Decimal(q["remaining_principal"]) == Decimal("20000.00")
+
+    # Top up enough and repay interest only first
+    interest = Decimal(q["unpaid_interest"])
+    client.post(
+        f"/users/{user['id']}/payment-balance/top-up",
+        json={"amount": str(interest + Decimal("5000.00"))},
+    )
+    partial = client.post(
+        f"/contracts/{contract_id}/early-repayment",
+        json={
+            "amount": str(interest + Decimal("1000.00")),
+            "user_id": user["id"],
+            "as_of": as_of.isoformat(),
+        },
+    )
+    assert partial.status_code == 201, partial.text
+    body = partial.json()
+    assert Decimal(body["interest_paid"]) == interest
+    assert Decimal(body["principal_paid"]) == Decimal("1000.00")
+    assert Decimal(body["remaining_principal"]) == Decimal("19000.00")
+    assert body["payment"]["contract_status"] == "ACTIVE"
+
+    schedule_after = client.get(f"/contracts/{contract_id}/schedule").json()
+    assert len(schedule_after) == 1
+    assert schedule_after[0]["status"] != "PAID"
+
+
+def test_overdue_fine_penalty_and_negative_payment_balance(client: TestClient) -> None:
+    registered = _register_user(
+        client,
+        email="overdue@example.com",
+        income="100000.00",
+        obligations="0.00",
+    )
+    user = registered["user"]
+    loan = _products(client)["MICRO_LOAN"]
+    app_resp = client.post(
+        "/applications",
+        json=_app_payload(loan, registered["client_id"], amount="2000.00", term=7),
+    )
+    application_id = app_resp.json()["id"]
+    assert _submit_and_drain(client, application_id)["status"] == "APPROVED"
+    _disburse(client, application_id)
+    contract_id = client.get(f"/applications/{application_id}/contract").json()["id"]
+    schedule = client.get(f"/contracts/{contract_id}/schedule").json()
+    first = schedule[0]
+    assert first["due_date"] is not None
+    assert len(schedule) == 1
+
+    from datetime import date, timedelta
+
+    due = date.fromisoformat(first["due_date"][:10])
+    as_of = due + timedelta(days=3)
+    processed = client.post(
+        f"/contracts/{contract_id}/overdue/process",
+        params={"as_of": as_of.isoformat()},
+    )
+    assert processed.status_code == 200, processed.text
+    assert processed.json()["processed"] >= 1
+
+    user_after = client.get(f"/users/{user['id']}").json()
+    assert Decimal(user_after["payment_balance"]) < 0
+
+    schedule_after = client.get(f"/contracts/{contract_id}/schedule").json()
+    paid_first = next(i for i in schedule_after if i["period_number"] == 1)
+    assert paid_first["status"] == "PAID"
+    assert Decimal(paid_first["fine_amount"]) > 0
 
 
 def test_client_logs_ingest(client: TestClient) -> None:

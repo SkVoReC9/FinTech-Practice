@@ -27,9 +27,20 @@ class UserOut(BaseModel):
     age: int
     income: Decimal
     obligations: Decimal
+    balance: Decimal
+    payment_balance: Decimal
     client_id: str
 
     model_config = {"from_attributes": True}
+
+
+class BalanceTopUpIn(BaseModel):
+    amount: Decimal = Field(gt=0)
+
+
+class PayFromBalanceIn(BaseModel):
+    amount: Decimal = Field(gt=0)
+    user_id: str
 
 
 class UserRegisterOut(BaseModel):

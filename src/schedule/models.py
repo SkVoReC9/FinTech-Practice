@@ -9,6 +9,7 @@ from src.shared.db import Base
 class InstallmentStatus(str, Enum):
     PENDING = "PENDING"
     PARTIALLY_PAID = "PARTIALLY_PAID"
+    OVERDUE = "OVERDUE"
     PAID = "PAID"
 
 
@@ -26,3 +27,8 @@ class ScheduleItemModel(Base):
     status: Mapped[str] = mapped_column(
         String(32), nullable=False, default=InstallmentStatus.PENDING.value
     )
+    due_date: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    fine_amount: Mapped[str] = mapped_column(String(32), nullable=False, default="0.00")
+    penalty_amount: Mapped[str] = mapped_column(String(32), nullable=False, default="0.00")
+    penalty_accrued_through: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    overdue_since: Mapped[str | None] = mapped_column(String(32), nullable=True)

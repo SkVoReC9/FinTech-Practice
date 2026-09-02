@@ -20,6 +20,7 @@ from src.shared.db import get_db
 from src.shared.errors import ValidationAppError
 from src.underwriting.service import UnderwritingService
 from src.user.repo import UserRepo
+from src.user.service import UserService
 
 router = APIRouter(prefix="/applications", tags=["applications"])
 
@@ -27,14 +28,18 @@ router = APIRouter(prefix="/applications", tags=["applications"])
 def get_application_service(db: Session = Depends(get_db)) -> ApplicationService:
     schedule_service = ScheduleService(ScheduleRepo(db))
     contract_service = ContractService(ContractRepo(db), schedule_service)
+    client_service = ClientService(ClientRepo(db))
+    user_repo = UserRepo(db)
+    user_service = UserService(user_repo, client_service)
     return ApplicationService(
         db=db,
         repo=ApplicationRepo(db),
-        client_service=ClientService(ClientRepo(db)),
+        client_service=client_service,
         product_service=ProductService(ProductRepo(db)),
         underwriting_service=UnderwritingService(),
         contract_service=contract_service,
-        user_repo=UserRepo(db),
+        user_repo=user_repo,
+        user_service=user_service,
     )
 
 
@@ -135,3 +140,19 @@ def decline_documents(
     service: ApplicationService = Depends(get_application_service),
 ) -> ApplicationOut:
     return service.decline_documents(application_id)
+
+
+@router.post("/{application_id}/disburse", response_model=ApplicationOut)
+def disburse_application(
+    application_id: str,
+    service: ApplicationService = Depends(get_application_service),
+) -> ApplicationOut:
+    return service.disburse(application_id)
+
+
+@router.post("/{application_id}/refuse", response_model=ApplicationOut)
+def refuse_application(
+    application_id: str,
+    service: ApplicationService = Depends(get_application_service),
+) -> ApplicationOut:
+    return service.refuse_by_user(application_id)

@@ -7,6 +7,8 @@ export type UserOut = {
   age: number;
   income: string;
   obligations: string;
+  balance: string;
+  payment_balance: string;
   client_id: string;
 };
 
@@ -65,4 +67,14 @@ export function recoverUser(payload: UserRecover): Promise<RecoverResponse> {
 
 export function getUser(id: string): Promise<UserOut> {
   return apiFetch<UserOut>(`/users/${id}`);
+}
+
+export function topUpPaymentBalance(
+  userId: string,
+  amount: string,
+): Promise<UserOut> {
+  return apiFetch<UserOut>(`/users/${userId}/payment-balance/top-up`, {
+    method: "POST",
+    body: JSON.stringify({ amount }),
+  });
 }

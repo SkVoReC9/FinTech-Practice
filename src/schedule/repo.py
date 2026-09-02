@@ -45,3 +45,10 @@ class ScheduleRepo:
             .order_by(ScheduleItemModel.period_number)
             .first()
         )
+
+    def delete_open_items(self, contract_id: str) -> None:
+        self.db.query(ScheduleItemModel).filter(
+            ScheduleItemModel.contract_id == contract_id,
+            ScheduleItemModel.status != "PAID",
+        ).delete(synchronize_session=False)
+        self.db.commit()

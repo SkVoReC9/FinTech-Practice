@@ -65,6 +65,39 @@ CORS: переменная `CORS_ORIGINS`.
 Локально: `tail -f logs/app.log`  
 Docker: volume `./logs:/app/logs`, либо `docker compose logs -f api`
 
+В Elasticsearch / Kibana смотреть data stream **`filebeat-*`** (Discover → Data View `filebeat-*`), не старый `fintech-logs-*`.
+
+### ELK + Filebeat (опционально)
+
+Схема как в учебном `awesomeProject`: **Filebeat читает Docker-логи контейнера `api`** → Elasticsearch → Kibana (**без Logstash**). Файл `logs/app.log` по-прежнему пишется локально для `tail -f`.
+
+**Запуск (profile `elk`):**
+
+```bash
+docker compose --profile elk up --build
+```
+
+Обычный стенд без ELK — как раньше: `docker compose up --build`.
+
+| Сервис | Порт хоста | URL / назначение |
+|--------|------------|------------------|
+| Elasticsearch | `9201` → `9200` | `http://localhost:9201` |
+| Kibana | `5602` → `5601` | `http://localhost:5602` |
+| Filebeat | — | docker logs контейнеров `*-api-*` → ES |
+
+Порты хоста `9201`/`5602` — чтобы не конфликтовать с другим локальным Elastic/Kibana на `9200`/`5601`.
+
+**Пайплайн:** stdout/stderr API в Docker → Filebeat (`elk/filebeat.yml`, input `container`) → data stream `filebeat-*` → Kibana.
+
+**Первый просмотр в Kibana:**
+1. Открыть http://localhost:5602
+2. Discover / Data View: `filebeat-*` (или `logs-*`), time field `@timestamp`
+3. Фильтры: `container.name`, `log_level`, `logger`, `project: fintech-practice`
+
+**Параметры стенда ELK:** Elastic **8.15.3**, single-node, security выключен. Heap ES `512m`. Конфиг: `elk/filebeat.yml`.
+
+На Linux перед стартом ES: `sysctl -w vm.max_map_count=262144`.
+
 #### `POST /client-logs` → 204
 
 ```json
@@ -92,8 +125,11 @@ docker compose up --build
 | Base URL | `http://localhost:8080` |
 | OpenAPI | `http://localhost:8080/docs` |
 | Health | `GET /health` → `{ "status": "ok" }` |
+| UI | `http://localhost:5173` |
 | SQLite (локально без Docker) | `fintech_practice.db` + Alembic |
-| Postgres (Docker) | сервис `db`, см. выше |
+| Postgres (Docker) | сервис `db`, порт хоста `5433` |
+| Kibana (profile `elk`) | `http://localhost:5602` |
+| Elasticsearch (profile `elk`) | `http://localhost:9201` |
 | Seed-продукты | коды `CONSUMER_CREDIT`, `MICRO_LOAN`, `CREDIT_CARD`, `AUTOCREDIT`, `IPOTEKA` (UUID при seed) |
 
 ## Каталог продуктов
@@ -144,9 +180,10 @@ docker compose up --build
 
 | Сущность | Значения | Примечание |
 |----------|----------|------------|
-| Заявка | `DRAFT` → `SUBMITTED` → `IN_CHECK` → `SCORING` → (`CLARIFICATION`) → `APPROVED` \| `REJECTED` \| `PENDING_DOCUMENTS` | Асинхронный конвейер с задержками; `CLARIFICATION` — запрос доп. документов; IPOTEKA после PASS → `PENDING_DOCUMENTS` |
-| Контракт | `ACTIVE`, `CLOSED` | При одобрении — `ACTIVE`; после полной оплаты — `CLOSED` |
-| Платёж графика | `PENDING`, `PARTIALLY_PAID`, `PAID` | |
+| Заявка | `DRAFT` → `SUBMITTED` → `IN_CHECK` → `SCORING` → (`CLARIFICATION`) → `APPROVED` → (`DEPOSIT_LOAN` \| `REJECTED_BY_USER`) \| `REJECTED` \| `PENDING_DOCUMENTS` | После `APPROVED` клиент сам: «Получить деньги» → `DEPOSIT_LOAN` или отказ → `REJECTED_BY_USER` |
+| Контракт | `ACTIVE`, `CLOSED` | Создаётся при `DEPOSIT_LOAN`; после полной оплаты — `CLOSED` |
+| Платёж графика | `PENDING`, `PARTIALLY_PAID`, `OVERDUE`, `PAID` | `due_date`; просрочка → штраф 5% + пени 0.1%/день + автосписание с `payment_balance` (может быть &lt; 0) |
+| Пользователь | `balance`, `payment_balance` | Кредитный (выдача) и платёжный (погашение; при просрочке уходит в минус) |
 
 ## Асинхронный кредитный конвейер
 
@@ -158,7 +195,7 @@ docker compose up --build
 
 | Env | По умолчанию | Описание |
 |-----|--------------|----------|
-| `CONVEYOR_STAGE_DELAY_SEC` | `5` | Задержка между этапами (сек) |
+| `CONVEYOR_STAGE_DELAY_SEC` | `25` | Задержка между этапами (сек). В Docker задано явно. |
 | `UPLOADS_DIR` | `uploads` | Корень загрузок clarification-файлов |
 | `DOCUMENTS_TTL_HOURS` | `72` | TTL для IPOTEKA `PENDING_DOCUMENTS` |
 
@@ -193,8 +230,10 @@ docker compose up --build
 
 **PASS**:
 
-- не IPOTEKA → `APPROVED` + контракт/график
-- IPOTEKA → `PENDING_DOCUMENTS` (`documents_due_at`)
+- не IPOTEKA → `APPROVED` (без контракта и без изменения `current_load`)
+- IPOTEKA → `PENDING_DOCUMENTS` (`documents_due_at`); после `documents/confirm` → `APPROVED`
+- Клиент из `APPROVED`: `POST .../disburse` → `DEPOSIT_LOAN` + контракт/график + **`current_load += future_monthly`** + **`user.balance += amount`**
+- Клиент из `APPROVED`: `POST .../refuse` → `REJECTED_BY_USER` (контракта нет)
 
 ### Уточнения (CLARIFICATION)
 
@@ -212,8 +251,10 @@ docker compose up --build
 
 | Метод | Путь | Поведение |
 |-------|------|-----------|
-| POST | `/applications/{id}/documents/confirm` | из `PENDING_DOCUMENTS` → `APPROVED` + контракт/график |
+| POST | `/applications/{id}/documents/confirm` | из `PENDING_DOCUMENTS` → `APPROVED` (без контракта) |
 | POST | `/applications/{id}/documents/decline` | → `REJECTED`, reason `documents_declined` |
+| POST | `/applications/{id}/disburse` | из `APPROVED` → `DEPOSIT_LOAN` + контракт/график + load + кредитный баланс |
+| POST | `/applications/{id}/refuse` | из `APPROVED` → `REJECTED_BY_USER` |
 
 TTL на GET / confirm / decline → `REJECTED` + `documents_ttl_expired`.
 
@@ -264,12 +305,16 @@ TTL на GET / confirm / decline → `REJECTED` + `documents_ttl_expired`.
     "age": 35,
     "income": "100000.00",
     "obligations": "10000.00",
+    "balance": "0.00",
+    "payment_balance": "0.00",
     "client_id": "<uuid>"
   },
   "secret_code": "A1B2C3D4",
   "client_id": "<uuid>"
 }
 ```
+
+`balance` — кредитный баланс (зачисление суммы при `DEPOSIT_LOAN`). `payment_balance` — платёжный баланс для погашения (пополнение по клику на сумму или при нехватке).
 
 Клиенту выставляется `credit_rating=700` (заглушка до скоринга).
 
@@ -305,7 +350,20 @@ TTL на GET / confirm / decline → `REJECTED` + `documents_ttl_expired`.
 
 #### `GET /users/{user_id}` → 200
 
-`UserOut` или 404 `user_not_found`.
+`UserOut` (включая `balance`, `payment_balance`) или 404 `user_not_found`.
+
+#### `POST /users/{user_id}/payment-balance/top-up` → 200
+
+```json
+{ "amount": "1000.00" }
+```
+
+Увеличивает `payment_balance`. Карточные данные в API **не** передаются (UI-theater).
+
+| HTTP | code |
+|------|------|
+| 400 | `invalid_amount` |
+| 404 | `user_not_found` |
 
 ### Клиенты
 
@@ -349,11 +407,40 @@ TTL на GET / confirm / decline → `REJECTED` + `documents_ttl_expired`.
   "grace_period": null,
   "property_amount": null,
   "down_payment": null,
-  "property_kind": null
+  "property_kind": null,
+  "offer_snapshot": {
+    "offer_id": "cc-1",
+    "title": "Кредит наличными",
+    "lender_kind": "bank",
+    "lender_id": "sber",
+    "lender_name": "Сбер",
+    "rate_from": "20.9000",
+    "rate_to": "25.9000",
+    "amount_from": "30000.00",
+    "amount_to": "1500000.00",
+    "term_from": 12,
+    "term_to": 60,
+    "term_unit": "MONTH",
+    "note": "Без залога",
+    "badge": "Популярное",
+    "product_code": "CONSUMER_CREDIT",
+    "product_type": "CREDIT",
+    "product_name": "Потребительский кредит",
+    "product_description": "10 000,00 ₽ – 2 000 000,00 ₽ · 6–60 мес.",
+    "product_min_amount": "10000.00",
+    "product_max_amount": "2000000.00",
+    "product_min_term": 6,
+    "product_max_term": 60,
+    "product_term_unit": "MONTH",
+    "product_min_annual_rate": "20.0000",
+    "product_max_annual_rate": "28.0000"
+  }
 }
 ```
 
-`amount` > 0, `term` > 0; дополнительно — в диапазоне продукта.
+`amount` > 0, `term` > 0; дополнительно — в диапазоне продукта **и** в лимитах `offer_snapshot` (`amount_from`…`amount_to`, `term_from`…`term_to`).
+
+`offer_snapshot` **обязателен**: снимок предложения банка/МФО и продукта, как видел пользователь на витрине.
 
 Продукт-специфичные поля (опциональны в схеме, **обязательны** при create для соответствующего типа):
 
@@ -364,12 +451,13 @@ TTL на GET / confirm / decline → `REJECTED` + `documents_ttl_expired`.
 | IPOTEKA | `property_amount`, `down_payment`, `property_kind` (`SECONDARY` \| `NEWBUILD`) | `property_amount > down_payment > 0`; сервер **перезаписывает** `amount = property_amount − down_payment` |
 | CREDIT / LOAN | — | Лишние поля игнорируются (`null`) |
 
-Ответ `ApplicationOut`: `id`, `client_id`, `product_id`, `amount`, `term`, `status` (`DRAFT`), `annual_rate` (`null`), `future_monthly` (`null`), `decision_reasons` (`[]`), `documents_due_at` (`null`), `documents_provided` (`false`), плюс те же продукт-поля (`car_condition`, `insurance_*`, `grace_period`, `property_*`)
+Ответ `ApplicationOut`: плюс `offer_snapshot` (или `null` у старых записей), `id`, `client_id`, `product_id`, `amount`, `term`, `status` (`DRAFT`), …
 
 | HTTP | code |
 |------|------|
-| 400 | `amount_out_of_range`, `term_out_of_range`, `validation_error` |
+| 400 | `amount_out_of_range`, `term_out_of_range`, `amount_outside_offer`, `term_outside_offer`, `validation_error` |
 | 404 | `client_not_found`, `product_not_found` |
+| 422 | нет / невалидный `offer_snapshot` |
 
 #### `GET /applications/{application_id}` → 200
 
@@ -402,7 +490,7 @@ TTL на GET / confirm / decline → `REJECTED` + `documents_ttl_expired`.
 
 Прогон до `CLARIFICATION` / `PENDING_DOCUMENTS` / `APPROVED` / `REJECTED` (QA/тесты).
 
-`ApplicationOut` дополнительно: `stage_due_at`, `clarification_type`, `clarification_message`, `clarification_satisfied`, `clarification_monthly_payments`, `clarification_obligations_count`, `created_at`, `events[]`, `clarification_files[]`.
+`ApplicationOut` дополнительно: `stage_due_at`, `clarification_type`, `clarification_message`, `clarification_satisfied`, `clarification_monthly_payments`, `clarification_obligations_count`, `created_at`, `events[]`, `clarification_files[]`, `decision_reasons` (коды), `decision_reasons_ru` (русские фразы для UI).
 
 #### `GET /applications/{application_id}/contract` → 200
 
@@ -424,11 +512,35 @@ TTL на GET / confirm / decline → `REJECTED` + `documents_ttl_expired`.
 
 #### `GET /contracts/{contract_id}/schedule` → 200
 
-Массив `ScheduleItemOut`: `id`, `contract_id`, `period_number`, `payment_amount`, `principal_amount`, `interest_amount`, `remaining_balance`, `paid_amount`, `status`
+Массив `ScheduleItemOut`: `id`, `contract_id`, `period_number`, `payment_amount`, `principal_amount`, `interest_amount`, `remaining_balance`, `paid_amount`, `status`, `due_date`, `fine_amount`, `penalty_amount`, `remaining_due`, `overdue`
+
+При GET начисляются штраф/пени по просроченным (без списания с баланса).
 
 | HTTP | code |
 |------|------|
 | 404 | `schedule_not_found` (пустой график / нет контракта) |
+
+#### `POST /contracts/{contract_id}/overdue/process` → 200
+
+Query: `as_of` (дата, опционально) — для QA «сдвинуть сегодня».  
+Аккрует штраф/пени и **автосписывает** `remaining_due` с `payment_balance` (`allow_negative`). Ответ: `{ "processed": N }`.
+
+`future_monthly` (нагрузка для скоринга): для `MONTH` — аннуитетный платёж; для `DAY` — **один balloon** (тело + простые проценты за срок).
+
+#### `GET /contracts/{contract_id}/early-repayment/quote` → 200
+
+Query: `as_of` (дата, опционально).  
+Ответ: `remaining_principal`, `unpaid_interest` (% с `last_payment_at`), `max_amount`, `as_of`.
+
+#### `POST /contracts/{contract_id}/early-repayment` → **201**
+
+Тело: `{ "amount": "1000.00", "user_id": "...", "as_of": "YYYY-MM-DD" }` (as_of опционально).  
+Списывает с `payment_balance`. Порядок: **проценты → тело**. Пересчитывает открытый график. При полном погашении — `CLOSED`.
+
+| HTTP | code |
+|------|------|
+| 409 | `insufficient_payment_balance`, `contract_owner_mismatch`, `contract_not_active` |
+| 400 | `payment_exceeds_early_max`, `invalid_payment_amount` |
 
 ### Платежи
 
@@ -448,6 +560,18 @@ TTL на GET / confirm / decline → `REJECTED` + `documents_ttl_expired`.
 | 400 | `invalid_payment_amount`, `payment_exceeds_due` |
 | 404 | `contract_not_found` |
 | 409 | `contract_not_active`, `no_open_installments` |
+
+#### `POST /contracts/{contract_id}/payments/from-balance` → **201**
+
+```json
+{ "amount": "1000.00", "user_id": "<uuid>" }
+```
+
+Сначала списывает сумму с `user.payment_balance`, затем проводит платёж как выше. `user.client_id` должен совпадать с `contract.client_id`.
+
+| HTTP | code |
+|------|------|
+| 409 | `insufficient_payment_balance`, `contract_owner_mismatch`, … (как у payments) |
 
 ## Формат ошибок
 
@@ -485,10 +609,12 @@ npm run dev
 
 | Путь | Экран |
 |------|--------|
-| `/` | Каталог: плитки продуктов с картинками |
-| `/products/:productId` | Форма продукта + предложения + **Оформить заявку** (auth при необходимости) |
-| `/profile` | Личный кабинет: список заявок пользователя |
-| `/profile/applications/:applicationId` | Карточка заявки: статус, таймлайн, clarification / документы IPOTEKA |
+| `/?tab=credit\|loan\|ipoteka\|autocredit` | Каталог по типу (по умолчанию `credit`; карты в «Кредиты») |
+| `/products/:productId` | Параметры продукта + **раскрываемые** предложения банков/МФО → оформление заявки по офферу |
+| `/profile` | ЛК: заявки + фильтры (тип / сумма / статус) |
+| `/profile/applications/:applicationId` | Карточка: снимок оффера, статус, таймлайн, clarification / документы IPOTEKA |
+
+Навигация: логотип / `/` — **все** продукты; вкладки **Кредиты / Займы / Ипотека / Автокредит** фильтруют (`/?tab=…`); ЛК активен; «Работа с обращениями» и «Документы» — disabled.
 
 Картинки: `frontend/public/products/` (`credit`, `loan`, `card`, `autocredit`, `ipoteka`).
 
@@ -498,34 +624,34 @@ npm run dev
 |---------|------|------------|
 | Кредит | Сумма, срок (мес.) | Приблизительный платёж (ставка = середина диапазона продукта, аннуитет) |
 | Займ | Сумма, срок (дн.) | — |
-| Автокредит | Сумма, срок, авто (новый / с пробегом / любой), ОСАГО / КАСКО | — |
+| Автокредит | Сумма, срок, авто (новый / с пробегом / любой), ОСАГО / КАСКО (нужен хотя бы один) | — |
 | Карта | Сумма лимита, грейс-период да/нет | — |
-| Ипотека | Сумма недвижимости, ПВ, сумма кредита (readonly = недвижимость − ПВ), вторичка / новостройка | — |
+| Ипотека | Сумма недвижимости, ПВ, сумма кредита (readonly), **срок (мес.)**, вторичка / новостройка | — |
 
-Под формой: **предложения партнёров** (до 20). Все карточки со **светло-зелёной** рамкой; после изменения параметров формы подходящие подсвечиваются **бирюзовым** (список не скрывается). Для микрозайма — логотипы МФО.
+Под формой: **предложения партнёров** (до 20). Карточка **раскрывается** по клику: детали + кнопка **«Оформить заявку по предложению»**. Подсветка: все — светло-зелёная рамка; подходящие под параметры — бирюзовая. Для микрозайма — логотипы МФО.
 
 ### Auth и заявка (UI)
 
-1. Кнопка **Оформить заявку** на форме продукта.
-2. Если в `localStorage` есть сессия (`fintech_session`) — `POST /applications` + `POST .../submit` (конвейер).
+1. Раскрыть оффер → в карточке задать **сумму и срок** в лимитах предложения → **Оформить заявку по предложению**.
+2. Если в `localStorage` есть сессия (`fintech_session`) — `POST /applications` (с `offer_snapshot`) + `POST .../submit`.
 3. Иначе модалка: **Вход** / **Регистрация** / **Восстановление**.
 4. После регистрации/восстановления UI один раз показывает `secret_code` — его нужно сохранить.
 5. В хедере: email + **Выйти**.
 6. Поле `accessToken` в сессии зарезервировано под будущий JWT (сейчас `null`).
+7. При **DEPOSIT_LOAN** (кнопка «Получить деньги») сервер увеличивает `client.current_load` на `future_monthly` и **`user.balance` (кредитный)** на `amount`.
+8. В шапке ЛК и в карточке заявки **платёжный баланс кликабелен** → форма пополнения (3‑D Secure theater). Форма также открывается при нехватке средств для оплаты. Займы: вкладки «График» (1 платёж) и «Частично-досрочное».
+9. При отказе UI показывает `decision_reasons_ru` (русские фразы); в API также остаются коды `decision_reasons`.
 
-### Что доступно в v0.1.8
+### Что доступно в v0.1.16
 
-- Каталог из `GET /products` (5 плиток)
-- Формы продуктов + подсветка офферов
-- Регистрация/вход/recover пользователей
-- Создание + submit заявки из UI (конвейер)
-- Личный кабинет: список заявок, карточка, таймлайн, clarification (файлы / обязательства), IPOTEKA documents
-- Асинхронный конвейер статусов с EDGE-запросом документов
-- Логирование API + UI (stdout + `logs/app.log`, `POST /client-logs`)
+- DAY: один платёж (простые %), вкладка частично-досрочного
+- Пополнение баланса по клику / при нехватке
+- Просрочка, выдача, 3DS, офферы, конвейер
 
 ### Что недоступно
 
-- Часть вкладок навигации — disabled (кроме каталога и ЛК)
-- Показ контракта / графика / платежей в UI
+- Вкладки «Работа с обращениями» и «Документы»
+- Уменьшение `current_load` при закрытии контракта
 - Рассылка кода на почту (recover отдаёт код в API)
+- Реальная эквайринговая оплата (карта не уходит на сервер)
 - Редактирование профиля пользователя

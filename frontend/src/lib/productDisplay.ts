@@ -29,6 +29,23 @@ export function displayName(product: Product): string {
   }
 }
 
+export function tileDescription(product: Product): string {
+  switch (product.code) {
+    case "CONSUMER_CREDIT":
+      return `${formatMoney(product.min_amount)} – ${formatMoney(product.max_amount)} · ${termLabel(product)}`;
+    case "MICRO_LOAN":
+      return `Быстрый займ на ${termLabel(product)}`;
+    case "CREDIT_CARD":
+      return `Лимит до ${formatMoney(product.max_amount)}`;
+    case "AUTOCREDIT":
+      return `На новый авто и с пробегом · ${termLabel(product)}`;
+    case "IPOTEKA":
+      return `Новостройка и вторичка · ${termLabel(product)}`;
+    default:
+      return `${formatMoney(product.min_amount)} – ${formatMoney(product.max_amount)}`;
+  }
+}
+
 export function typeLabel(product: Product): string {
   switch (product.product_type) {
     case "CREDIT":
